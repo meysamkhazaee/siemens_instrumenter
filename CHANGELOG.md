@@ -4,6 +4,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.1] - 2026-12-02
+
+### Fixed
+- Non-reproducible test outcomes. Some faulty versions (and the original printtokens2 on input `uslin.933`) read uninitialised memory, so their output depended on the randomised memory layout: reruns of printtokens2 v10 and replace v13/v15/v23 gave different traces, and 26 replace v23 tests flipped pass/fail. `run_test_scenarios.py` now runs programs with ASLR disabled (`personality(ADDR_NO_RANDOMIZE)`, inherited by children; warns if unavailable), a fixed minimal environment, and run-independent argv (the trace path no longer contains the pid).
+- Tests without an input file get empty stdin instead of inheriting the runner's stdin. Tests that redirect stdin from a file that does not exist are reported with `[WARN]` (the replace input in `input/siemens` lacked 1,554 of its 2,000 `inputs/input/ruin.*` files, so 1,948 of 5,542 replace tests had run with no input).
+
+### Added
+- `tests/test_deterministic_execution.py`.
+
 ## [1.4.0] - 2026-12-02
 
 ### Fixed

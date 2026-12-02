@@ -653,3 +653,45 @@ def detect_compile_flags(h_files: dict[str, Path], source_dirs: list[Path]) -> l
         if sdir and sdir.is_dir():
             flags.append(f"-I{sdir}")
     return flags
+
+
+# ---------------------------------------------------------------------------
+# Deterministic test execution
+#
+# Several faulty Siemens versions (and the original printtokens2 on some
+# inputs) read uninitialised memory or out of bounds. Their output then
+# depends on the process memory layout, which Linux randomises per run
+# (ASLR) and which also shifts with the size of argv/envp. To make reruns
+# bit-reproducible, programs under test run with address-space randomisation
+# disabled (personality ADDR_NO_RANDOMIZE, inherited by every child), a fixed
+# minimal environment and run-independent argv.
+# ---------------------------------------------------------------------------
+
+ADDR_NO_RANDOMIZE = 0x0040000
+EXEC_ENV = {"LC_ALL": "C", "PATH": "/usr/bin:/bin"}
+_ASLR_STATE: bool | None = None
+
+
+def disable_aslr_for_children() -> bool:
+    """Disable ASLR for this process and all programs it starts (Linux only).
+
+    Must be called from the main thread before worker threads are created
+    (personality is copied to new threads and children). Returns True if
+    randomisation is off afterwards.
+    """
+    global _ASLR_STATE
+    if _ASLR_STATE is not None:
+        return _ASLR_STATE
+    _ASLR_STATE = False
+    if sys.platform.startswith("linux"):
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL(None, use_errno=True)
+            current = libc.personality(0xFFFFFFFF)
+            if current != -1:
+                if current & ADDR_NO_RANDOMIZE or libc.personality(current | ADDR_NO_RANDOMIZE) != -1:
+                    _ASLR_STATE = bool(libc.personality(0xFFFFFFFF) & ADDR_NO_RANDOMIZE)
+        except (OSError, AttributeError):
+            _ASLR_STATE = False
+    return _ASLR_STATE

@@ -31,7 +31,7 @@ import run_test_scenarios as rts
 
 def _run(cmd, stdin_data, cwd):
     try:
-        r = subprocess.run(cmd, input=stdin_data, capture_output=True, timeout=15, cwd=str(cwd))
+        r = subprocess.run(cmd, input=stdin_data, capture_output=True, timeout=15, cwd=str(cwd), env=repos.EXEC_ENV)
         return r.stdout, r.returncode, rts._snapshot_dir_files(cwd)
     except subprocess.TimeoutExpired:
         return None, "timeout", {}
@@ -73,7 +73,7 @@ def check_target(repo: str, version: str, input_base: Path, siemens_dir: Path, j
 
         def one(item):
             stdin_file = item["stdin_file"]
-            stdin_data = stdin_file.read_bytes() if (stdin_file and stdin_file.is_file()) else None
+            stdin_data = stdin_file.read_bytes() if (stdin_file and stdin_file.is_file()) else b""
             cwd_a = rts._get_worker_cwd(tmp, "plain")
             res_a = _run([str(plain_exe), *item["args"]], stdin_data, cwd_a)
             cwd_b = rts._get_worker_cwd(tmp, "instr")
@@ -101,6 +101,7 @@ def main() -> int:
     ap.add_argument("-j", "--jobs", type=int, default=8)
     ap.add_argument("--json", help="write the per-target results here")
     args = ap.parse_args()
+    repos.disable_aslr_for_children()
     input_base = Path(args.input_dir).resolve()
     siemens_dir = Path(args.siemens_dir).resolve()
     repo_list = repos.CLASSIC_SIEMENS_REPOS if args.repos == "all" else args.repos.split(",")

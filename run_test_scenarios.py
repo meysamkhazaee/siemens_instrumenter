@@ -183,6 +183,8 @@ def parse_universe_tests(universe_file: Path, *asset_roots: Path):
             "args": resolved_args,
             "file_arg_paths": file_arg_paths,
             "stdin_file": stdin_file,
+            # A redirection whose file is absent (incomplete benchmark input).
+            "stdin_missing": stdin_rel if (stdin_rel and stdin_file is None) else None,
             "raw_line": raw,
         })
 
@@ -759,12 +761,13 @@ def _run_orig_oracle_item(
     args = test_item["args"]
     file_arg_paths = test_item.get("file_arg_paths", {})
     stdin_file = test_item["stdin_file"]
-    stdin_data = stdin_file.read_bytes() if (stdin_file and stdin_file.is_file()) else None
+    # Empty stdin (never the runner's own stdin) when there is no input file.
+    stdin_data = stdin_file.read_bytes() if (stdin_file and stdin_file.is_file()) else b""
 
     orig_cwd = _get_worker_cwd(temp_dir, "orig")
     orig_args = _prepare_test_args_for_cwd(args, file_arg_paths, orig_cwd, copy_file_args)
     try:
-        r_orig = subprocess.run([str(exe_orig), "--p-output", os.devnull, *orig_args], input=stdin_data, capture_output=True, timeout=15, cwd=str(orig_cwd))
+        r_orig = subprocess.run([str(exe_orig), "--p-output", os.devnull, *orig_args], input=stdin_data, capture_output=True, timeout=15, cwd=str(orig_cwd), env=repos.EXEC_ENV)
         snap = _snapshot_dir_files(orig_cwd) if copy_file_args or any(orig_cwd.iterdir()) else {}
         return (False, r_orig.stdout, r_orig.returncode, snap)
     except subprocess.TimeoutExpired:
@@ -786,9 +789,11 @@ def run_single_test_pair(
     args = test_item["args"]
     file_arg_paths = test_item.get("file_arg_paths", {})
     stdin_file = test_item["stdin_file"]
-    stdin_data = stdin_file.read_bytes() if (stdin_file and stdin_file.is_file()) else None
+    # Empty stdin (never the runner's own stdin) when there is no input file.
+    stdin_data = stdin_file.read_bytes() if (stdin_file and stdin_file.is_file()) else b""
 
-    trace_faulty_file = temp_dir / f"trace_faulty_{test_id}_{os.getpid()}.txt"
+    # Run-independent argv (no pid): see repos.disable_aslr_for_children().
+    trace_faulty_file = temp_dir / f"trace_faulty_{test_id}.txt"
     faulty_cwd = _get_worker_cwd(temp_dir, "faulty")
 
     r_faulty = None
@@ -809,7 +814,7 @@ def run_single_test_pair(
     try:
         faulty_args = _prepare_test_args_for_cwd(args, file_arg_paths, faulty_cwd, copy_file_args)
         cmd_faulty = [str(exe_faulty), "--p-output", str(trace_faulty_file)] + faulty_args
-        r_faulty = subprocess.run(cmd_faulty, input=stdin_data, capture_output=True, timeout=15, cwd=str(faulty_cwd))
+        r_faulty = subprocess.run(cmd_faulty, input=stdin_data, capture_output=True, timeout=15, cwd=str(faulty_cwd), env=repos.EXEC_ENV)
     except subprocess.TimeoutExpired:
         faulty_timed_out = True
     duration_sec = round(time.perf_counter() - started, 4)
@@ -962,6 +967,12 @@ def execute_version_tests(
         test_items = test_items[:max_tests]
 
     total_tests = len(test_items)
+    missing_stdin = [item for item in test_items if item.get("stdin_missing")]
+    if missing_stdin:
+        print(
+            f"[WARN] {repo_name}: {len(missing_stdin)}/{total_tests} tests redirect stdin from a missing file "
+            f"(e.g. {missing_stdin[0]['stdin_missing']}); they run with empty stdin. Is the benchmark input complete?"
+        )
     print(f"\n[{repo_name.upper()} - {version_name}] Running {total_tests} tests with {workers} workers...")
     print(f"  Fault markers: {[f'P{m}' for m in sorted(fault_markers)]}")
 
@@ -1231,6 +1242,8 @@ def main():
 
     args = parser.parse_args()
     repos.enable_line_buffered_stdout()
+    if not repos.disable_aslr_for_children():
+        print("[WARN] could not disable ASLR; programs with undefined behaviour may not rerun bit-identically")
 
     input_base = Path(args.input_dir).resolve()
     siemens_base = Path(args.siemens_dir).resolve()
