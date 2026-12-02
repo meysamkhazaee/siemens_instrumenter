@@ -69,6 +69,12 @@ tests, and generate trace datasets:
   # Run all 7 repositories and all 139 versions with 8 worker threads:
   python run_test_scenarios.py --repo all --version all -j 8
 
+  # Repo keywords (also for batch_instrument.py --repos):
+  #   all = 7 classic Siemens programs, sir = space gzip grep sed flex,
+  #   everything = Siemens + SIR. Keyword-selected repos without input are
+  #   skipped with [WARN]; an explicitly named repo with no versions makes the
+  #   command exit non-zero.
+
 Output datasets are generated in:
   output/datasets/<repo>/
 

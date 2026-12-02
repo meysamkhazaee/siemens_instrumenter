@@ -106,5 +106,45 @@ class EmptyRepoWarningTests(unittest.TestCase):
             self.assertIn("[WARN] printtokens", err.getvalue())
 
 
+class RepoSelectionTests(unittest.TestCase):
+    CLASSIC = ["printtokens", "printtokens2", "replace", "schedule", "schedule2", "tcas", "totinfo"]
+
+    def test_all_means_classic_siemens_only(self):
+        selected, explicit = repos.expand_repo_selection("all")
+        self.assertEqual(selected, self.CLASSIC)
+        self.assertEqual(explicit, set())
+
+    def test_default_is_all(self):
+        self.assertEqual(repos.expand_repo_selection(None)[0], self.CLASSIC)
+
+    def test_sir_and_everything(self):
+        self.assertEqual(repos.expand_repo_selection("sir")[0], ["space", "gzip", "grep", "sed", "flex"])
+        self.assertEqual(repos.expand_repo_selection(["everything"])[0], self.CLASSIC + ["space", "gzip", "grep", "sed", "flex"])
+
+    def test_mixed_comma_and_list_tokens(self):
+        selected, explicit = repos.expand_repo_selection(["tcas,space", "all"])
+        self.assertEqual(selected[:2], ["tcas", "space"])
+        self.assertEqual(len(selected), 8)
+        self.assertEqual(explicit, {"tcas", "space"})
+
+    def test_group_selection_skips_absent_inputs_with_zero_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "siemens").mkdir()
+            (root / "input").mkdir()
+            argv = [
+                "run_test_scenarios.py", "--repo", "all", "--version", "all",
+                "--input-dir", str(root / "input"), "--siemens-dir", str(root / "siemens"),
+                "--out-results", str(root / "results"),
+            ]
+            err = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(err):
+                rc = run_test_scenarios.main()
+            self.assertEqual(rc, 0)
+            self.assertIn("[WARN] tcas", err.getvalue())
+            self.assertNotIn("space", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

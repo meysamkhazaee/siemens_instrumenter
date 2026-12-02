@@ -258,7 +258,11 @@ def main():
     parser.add_argument(
         "--repos",
         nargs="+",
-        help="Filter specific repos (e.g. tcas space gzip grep sed flex)"
+        help=(
+            "Repos to instrument: ids (e.g. tcas space) and/or the keywords "
+            "'all' (7 classic Siemens programs, default), 'sir' (space gzip grep sed flex) "
+            "or 'everything' (Siemens + SIR)"
+        )
     )
     parser.add_argument(
         "--compile",
@@ -302,7 +306,7 @@ def main():
     print(f"Compile to exe  : {args.compile}")
     print("=" * 60)
 
-    target_repos = args.repos if args.repos else repos.SIEMENS_REPOS
+    target_repos, explicit_repos = repos.expand_repo_selection(args.repos)
     print("[1/2] Preparing output directories...")
     for repo_id in target_repos:
         if repos.find_repo_base(input_dir, repo_id) is not None:
@@ -310,20 +314,24 @@ def main():
     print("      --> Output structure ready (reading test assets directly from input dir).")
 
     print("[2/2] Discovering and instrumenting versions...")
-    targets = discover_targets(input_dir, args.repos)
+    targets = discover_targets(input_dir, target_repos)
     print(f"Discovered {len(targets)} targets across repositories:")
     repo_counts = {}
     for t in targets:
         repo_counts[t["repo"]] = repo_counts.get(t["repo"], 0) + 1
     for r_id, count in sorted(repo_counts.items()):
         print(f"  - {r_id:<14}: {count} versions")
-    empty_requested = find_empty_requested_repos(targets, args.repos or [])
-    for r_id in empty_requested:
-        print(
-            f"[WARN] {r_id}: no versions discovered under {input_dir} "
-            "(missing or empty benchmark data?)",
-            file=sys.stderr,
-        )
+    empty_repos = find_empty_requested_repos(targets, target_repos)
+    empty_requested = [r for r in empty_repos if r in explicit_repos]
+    for r_id in empty_repos:
+        if r_id in explicit_repos:
+            print(
+                f"[WARN] {r_id}: no versions discovered under {input_dir} "
+                "(missing or empty benchmark data?)",
+                file=sys.stderr,
+            )
+        else:
+            print(f"[WARN] {r_id}: input absent or empty under {input_dir}; skipped", file=sys.stderr)
     print("-" * 60)
 
     start_all = time.time()
@@ -366,6 +374,7 @@ def main():
         print(f"Compiled OK    : {comp_ok}/{len(results)}")
 
     summary_path = output_dir / "instrumentation_summary.json"
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
     summary_data = {
         "total": len(results),
         "succeeded": success_count,

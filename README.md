@@ -36,8 +36,13 @@ python run_test_scenarios.py --repo schedule --version v3 --max-tests 50
 # اجرای تمام نسخه‌های یک برنامه:
 python run_test_scenarios.py --repo schedule --version all
 
-# اجرای تمام برنامه‌های Siemens و SIR به‌صورت موازی با ۸ پردازه:
+# اجرای ۷ برنامه‌ی کلاسیک Siemens به‌صورت موازی با ۸ پردازه:
 python run_test_scenarios.py --repo all --version all -j 8
+
+# کلیدواژه‌ها: all = ۷ برنامه‌ی Siemens، sir = space/gzip/grep/sed/flex، everything = هر دو.
+# برنامه‌هایی که با کلیدواژه انتخاب شده‌اند و ورودی ندارند با [WARN] رد می‌شوند؛
+# برنامه‌ای که صریحاً نام برده شود و نسخه‌ای نداشته باشد، کد خروج غیرصفر می‌دهد.
+python run_test_scenarios.py --repo everything --version all -j 8
 
 # یا اجرای یکی از برنامه‌های SIR (مثل space، gzip، grep، sed، flex):
 python batch_instrument.py --repos space gzip grep sed flex

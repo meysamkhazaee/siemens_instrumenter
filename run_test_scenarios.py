@@ -38,7 +38,7 @@ import instrumenter
 import repos
 
 
-SIEMENS_REPOS = list(repos.SIEMENS_REPOS)
+SIEMENS_REPOS = list(repos.ALL_REPOS)
 natural_sort_key = repos.natural_sort_key
 get_source_stem = repos.get_source_stem
 
@@ -833,7 +833,11 @@ def main():
     parser.add_argument(
         "--repo",
         default="tcas",
-        help="Repository to test (e.g. tcas, schedule, space, gzip, grep, sed, flex, or 'all')"
+        help=(
+            "Comma-separated repos to test (e.g. tcas,schedule or space) and/or the keywords "
+            "'all' (7 classic Siemens programs), 'sir' (space gzip grep sed flex) "
+            "or 'everything' (Siemens + SIR)"
+        )
     )
     parser.add_argument(
         "--version",
@@ -881,10 +885,7 @@ def main():
     siemens_base = Path(args.siemens_dir).resolve()
     results_base = Path(args.out_results).resolve()
 
-    if args.repo == "all":
-        target_repos = SIEMENS_REPOS
-    else:
-        target_repos = [r.strip() for r in args.repo.split(",") if r.strip()]
+    target_repos, explicit_repos = repos.expand_repo_selection(args.repo)
 
     print("=" * 70)
     print(f" Siemens & SIR Test Scenario Runner & Dataset Generator (v{instrumenter.__version__})")
@@ -900,11 +901,20 @@ def main():
     all_summaries = []
     empty_requested: list[str] = []
 
+    def _report_missing(r_name: str, reason: str) -> None:
+        if r_name in explicit_repos:
+            print(f"[WARN] {r_name}: {reason}", file=sys.stderr, flush=True)
+            empty_requested.append(r_name)
+        else:
+            print(f"[WARN] {r_name}: {reason}; skipped", file=sys.stderr, flush=True)
+
     for r_name in target_repos:
         r_dir = siemens_base / r_name
         if not r_dir.is_dir():
-            print(f"[WARN] {r_name}: instrumented repo directory not found: {r_dir}", file=sys.stderr)
-            empty_requested.append(r_name)
+            _report_missing(r_name, f"instrumented repo directory not found: {r_dir}")
+            continue
+        if repos.find_repo_base(input_base, r_name) is None:
+            _report_missing(r_name, f"benchmark input not found under {input_base}")
             continue
 
         v_names_set = {
@@ -923,8 +933,7 @@ def main():
                 )
         v_names = sorted(v_names_set, key=natural_sort_key)
         if not v_names:
-            print(f"[WARN] {r_name}: no instrumented versions found under {r_dir}", file=sys.stderr)
-            empty_requested.append(r_name)
+            _report_missing(r_name, f"no instrumented versions found under {r_dir}")
             continue
 
         target_versions = v_names if args.version == "all" else [args.version]

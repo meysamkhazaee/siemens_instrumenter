@@ -158,9 +158,55 @@ BENCHMARK_REPOS = [
 ]
 
 REPO_MAP = {entry["id"]: entry for entry in BENCHMARK_REPOS}
-SIEMENS_REPOS = [entry["id"] for entry in BENCHMARK_REPOS]
+ALL_REPOS = [entry["id"] for entry in BENCHMARK_REPOS]
 CLASSIC_SIEMENS_REPOS = [entry["id"] for entry in BENCHMARK_REPOS if entry["suite"] == "Siemens"]
 SIR_REPOS = [entry["id"] for entry in BENCHMARK_REPOS if entry["suite"] == "SIR"]
+# Backwards-compatible alias: every registered repo (Siemens + SIR).
+SIEMENS_REPOS = ALL_REPOS
+
+# Selection keywords accepted by --repo / --repos.
+#   all        -> the 7 classic Siemens programs
+#   sir        -> the larger SIR programs (space, gzip, grep, sed, flex)
+#   everything -> Siemens + SIR
+REPO_GROUPS = {
+    "all": CLASSIC_SIEMENS_REPOS,
+    "siemens": CLASSIC_SIEMENS_REPOS,
+    "sir": SIR_REPOS,
+    "everything": ALL_REPOS,
+}
+
+
+def expand_repo_selection(tokens) -> tuple[list[str], set[str]]:
+    """Expand repo ids and group keywords into an ordered repo list.
+
+    ``tokens`` may be a string or an iterable of strings; each item may itself be
+    a comma-separated list.  Returns ``(repo_ids, explicit_ids)`` where
+    ``explicit_ids`` are the repos named directly (not via a group keyword).
+    Missing data for explicit repos is an error; for group members it is only
+    a warning.
+    """
+    if tokens is None:
+        tokens = ["all"]
+    elif isinstance(tokens, str):
+        tokens = [tokens]
+
+    selected: list[str] = []
+    explicit: set[str] = set()
+    for item in tokens:
+        for token in str(item).split(","):
+            token = token.strip()
+            if not token:
+                continue
+            group = REPO_GROUPS.get(token.lower())
+            if group is not None:
+                members = group
+            else:
+                members = [token]
+                explicit.add(token)
+            for repo_id in members:
+                if repo_id not in selected:
+                    selected.append(repo_id)
+    return selected, explicit
 
 _VERSION_DIR_RE = re.compile(r"^v\d+$")
 
