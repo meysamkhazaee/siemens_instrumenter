@@ -619,6 +619,19 @@ class Point:
         self.func = func
         self.file_name = file_name
 
+        # Structural metadata used only for fault mapping (never affects
+        # the instrumented output). Keys (all optional):
+        #   role:           entry | block_entry | cond | then | else | body |
+        #                   exit | case | merge | block
+        #   stmt:           owning control statement {id, kind, begin_line,
+        #                   end_line, header_begin_line, header_end_line}
+        #   region:         (begin_line, end_line) of the code this point is
+        #                   the entry of (function body, branch, loop body ...)
+        #   scope:          (begin_line, end_line) of the enclosing block the
+        #                   point sits in (for cond/block/merge/exit points)
+        #   function_lines: (begin_line, end_line) of the enclosing function
+        self.meta = {}
+
         self.marker = None
 
 
@@ -639,6 +652,124 @@ def collect_points(
 
     main_found = False
     current_function = "main"
+    current_function_lines = None
+
+    # Stack of (begin_line, end_line) of the enclosing block / wrapped
+    # single statement; used only for fault-mapping metadata.
+    scope_stack = []
+
+    # ========================================================
+    # Fault-mapping metadata helpers (no effect on output)
+    # ========================================================
+
+    def offset_line(offset):
+
+        if offset is None:
+            return None
+
+        return line_number(
+            source_data,
+            max(0, min(offset, len(source_data)))
+        )
+
+    def node_lines(node):
+
+        begin = get_begin(node)
+
+        if begin is None:
+            return None
+
+        ends = [
+            value
+            for value in (
+                get_end(node),
+                statement_end(node)
+                if node.get("kind") != "CompoundStmt"
+                else None,
+            )
+            if value is not None
+        ]
+
+        end = max(ends) if ends else begin + 1
+
+        return (
+            offset_line(begin),
+            offset_line(max(begin, end - 1)),
+        )
+
+    def stmt_info(statement, body_nodes):
+
+        lines = node_lines(statement)
+
+        if lines is None:
+            return None
+
+        kind = statement.get("kind")
+        header_nodes = [
+            child
+            for child in children(statement)
+            if not any(child is body for body in body_nodes)
+        ]
+
+        if kind == "DoStmt" and body_nodes:
+            body_end = get_end(body_nodes[0])
+            header_begin = (
+                offset_line(body_end - 1)
+                if body_end is not None
+                else lines[1]
+            )
+            header_end = lines[1]
+        else:
+            header_begin = lines[0]
+            ends = [
+                get_end(child)
+                for child in header_nodes
+                if get_end(child) is not None
+            ]
+            header_end = (
+                offset_line(max(ends) - 1)
+                if ends
+                else lines[0]
+            )
+
+        return {
+            "id": get_begin(statement),
+            "kind": kind,
+            "begin_line": lines[0],
+            "end_line": lines[1],
+            "header_begin_line": header_begin,
+            "header_end_line": max(header_begin, header_end),
+        }
+
+    def current_scope():
+
+        return scope_stack[-1] if scope_stack else current_function_lines
+
+    def branch_meta(role, statement_meta, region_node):
+
+        meta = {
+            "role": role,
+            "stmt": statement_meta,
+        }
+
+        if region_node is not None:
+            region = node_lines(region_node)
+            if region is not None:
+                meta["region"] = region
+
+        return meta
+
+    def anchor_meta(role, statement_meta=None):
+
+        meta = {
+            "role": role,
+            "scope": current_scope(),
+        }
+
+        if statement_meta is not None:
+            meta["stmt"] = statement_meta
+
+        return meta
 
     # ========================================================
     # Add P point
@@ -649,7 +780,8 @@ def collect_points(
         kind,
         position,
         data=None,
-        source_offset=None
+        source_offset=None,
+        meta=None
     ):
 
         if offset is None:
@@ -694,6 +826,10 @@ def collect_points(
                 file_name=Path(source).name,
             )
         )
+        point_meta = dict(meta or {})
+        if current_function_lines is not None:
+            point_meta["function_lines"] = current_function_lines
+        points[-1].meta = point_meta
 
     # ========================================================
     # Compound {
@@ -912,7 +1048,8 @@ def collect_points(
     def add_block_entry(
         compound,
         kind,
-        data=None
+        data=None,
+        meta=None
     ):
 
         offset, position = (
@@ -921,11 +1058,18 @@ def collect_points(
             )
         )
 
+        if meta is None:
+            meta = {"role": "block_entry"}
+            region = node_lines(compound)
+            if region is not None:
+                meta["region"] = region
+
         add(
             offset,
             kind,
             position,
-            data
+            data,
+            meta=meta
         )
 
     # ========================================================
@@ -947,7 +1091,8 @@ def collect_points(
 
     def add_wrapped_body(
         statement,
-        kind
+        kind,
+        meta=None
     ):
 
         begin = get_begin(statement)
@@ -965,8 +1110,23 @@ def collect_points(
             "wrap-statement",
             {
                 "end": end
-            }
+            },
+            meta=meta
         )
+
+    def process_wrapped_single(
+        statement
+    ):
+
+        lines = node_lines(statement)
+        scope_stack.append(lines or current_scope())
+        try:
+            return process_single_statement(
+                statement,
+                True
+            )
+        finally:
+            scope_stack.pop()
 
     # ========================================================
     # Single nested statement
@@ -1048,13 +1208,20 @@ def collect_points(
             then_statement = items[-1]
             else_statement = None
 
+        if_meta = stmt_info(
+            statement,
+            [then_statement]
+            + ([else_statement] if else_statement is not None else [])
+        )
+
         # Current straight-line block does not yet have a P.
         if not covered:
 
             add(
                 get_begin(statement),
                 "IfBlock",
-                "before-statement"
+                "before-statement",
+                meta=anchor_meta("cond", if_meta)
             )
 
             covered = True
@@ -1072,19 +1239,20 @@ def collect_points(
                 then_statement,
                 entry_probe=True,
                 entry_kind="IfThen",
-                initial_covered=False
+                initial_covered=False,
+                entry_meta=branch_meta("then", if_meta, then_statement)
             )
 
         else:
 
             add_wrapped_body(
                 then_statement,
-                "IfThen"
+                "IfThen",
+                meta=branch_meta("then", if_meta, then_statement)
             )
 
-            process_single_statement(
-                then_statement,
-                True
+            process_wrapped_single(
+                then_statement
             )
 
         # ----------------------------------------------------
@@ -1102,7 +1270,8 @@ def collect_points(
                     else_statement,
                     entry_probe=True,
                     entry_kind="IfElse",
-                    initial_covered=False
+                    initial_covered=False,
+                    entry_meta=branch_meta("else", if_meta, else_statement)
                 )
 
             elif (
@@ -1111,21 +1280,20 @@ def collect_points(
             ):
 
                 # else if(...)
-                process_single_statement(
-                    else_statement,
-                    True
+                process_wrapped_single(
+                    else_statement
                 )
 
             else:
 
                 add_wrapped_body(
                     else_statement,
-                    "IfElse"
+                    "IfElse",
+                    meta=branch_meta("else", if_meta, else_statement)
                 )
 
-                process_single_statement(
-                    else_statement,
-                    True
+                process_wrapped_single(
+                    else_statement
                 )
 
         # ----------------------------------------------------
@@ -1137,7 +1305,8 @@ def collect_points(
             add(
                 statement_end(statement),
                 "IfMerge",
-                "after-statement"
+                "after-statement",
+                meta=anchor_meta("merge", if_meta)
             )
 
             return True
@@ -1160,6 +1329,13 @@ def collect_points(
         if not items:
             return covered
 
+        if kind == "DoStmt":
+            body = items[0]
+        else:
+            body = items[-1]
+
+        loop_meta = stmt_info(statement, [body])
+
         # No duplicate marker when preceding block already
         # represents entry to this loop.
         if not covered:
@@ -1167,7 +1343,8 @@ def collect_points(
             add(
                 get_begin(statement),
                 "LoopHeader",
-                "before-statement"
+                "before-statement",
+                meta=anchor_meta("cond", loop_meta)
             )
 
             covered = True
@@ -1175,11 +1352,6 @@ def collect_points(
         # ----------------------------------------------------
         # Body
         # ----------------------------------------------------
-
-        if kind == "DoStmt":
-            body = items[0]
-        else:
-            body = items[-1]
 
         if (
             body.get("kind")
@@ -1193,7 +1365,8 @@ def collect_points(
                     kind
                     + "Body"
                 ),
-                initial_covered=False
+                initial_covered=False,
+                entry_meta=branch_meta("body", loop_meta, body)
             )
 
         else:
@@ -1207,19 +1380,20 @@ def collect_points(
             #
             add_wrapped_body(
                 body,
-                kind + "Body"
+                kind + "Body",
+                meta=branch_meta("body", loop_meta, body)
             )
 
-            process_single_statement(
-                body,
-                True
+            process_wrapped_single(
+                body
             )
 
         # Loop completion / zero-iteration path.
         add(
             statement_end(statement),
             kind + "Exit",
-            "after-statement"
+            "after-statement",
+            meta=anchor_meta("exit", loop_meta)
         )
 
         return True
@@ -1228,7 +1402,7 @@ def collect_points(
     # SWITCH / CASE
     # ========================================================
 
-    def process_switch_label(label):
+    def process_switch_label(label, switch_meta=None, switch_region=None):
 
         items = children(label)
 
@@ -1254,7 +1428,17 @@ def collect_points(
                 else "CaseEntry"
             ),
             "before-statement",
-            source_offset=get_begin(label)
+            source_offset=get_begin(label),
+            meta={
+                "role": "case",
+                "stmt": switch_meta,
+                # Fall-through: a label's code runs to the end of the switch.
+                "region": (
+                    (offset_line(get_begin(label)), switch_region[1])
+                    if switch_region
+                    else None
+                ),
+            }
         )
 
         kind = sub_statement.get("kind")
@@ -1267,7 +1451,9 @@ def collect_points(
         }:
 
             return process_switch_label(
-                sub_statement
+                sub_statement,
+                switch_meta,
+                switch_region
             )
 
         if kind == "IfStmt":
@@ -1324,23 +1510,27 @@ def collect_points(
         if not items:
             return covered
 
+        body = items[-1]
+        switch_meta = stmt_info(statement, [body])
+        switch_region = node_lines(body)
+
         if not covered:
 
             add(
                 get_begin(statement),
                 "SwitchBlock",
-                "before-statement"
+                "before-statement",
+                meta=anchor_meta("cond", switch_meta)
             )
 
             covered = True
-
-        body = items[-1]
 
         if body.get("kind") == "CompoundStmt":
 
             switch_covered = False
 
             body_items = children(body)
+            scope_stack.append(switch_region or current_scope())
 
             for index, child in enumerate(
                 body_items
@@ -1360,7 +1550,9 @@ def collect_points(
 
                     switch_covered = (
                         process_switch_label(
-                            child
+                            child,
+                            switch_meta,
+                            switch_region
                         )
                     )
 
@@ -1408,7 +1600,8 @@ def collect_points(
                                 ""
                             )
                             + "Block",
-                            "before-statement"
+                            "before-statement",
+                            meta=anchor_meta("block")
                         )
 
                     switch_covered = False
@@ -1424,12 +1617,15 @@ def collect_points(
 
                     switch_covered = True
 
+            scope_stack.pop()
+
         if has_next:
 
             add(
                 statement_end(statement),
                 "SwitchExit",
-                "after-statement"
+                "after-statement",
+                meta=anchor_meta("merge", switch_meta)
             )
 
             return True
@@ -1444,7 +1640,28 @@ def collect_points(
         compound,
         entry_probe=False,
         entry_kind="BlockEntry",
-        initial_covered=False
+        initial_covered=False,
+        entry_meta=None
+    ):
+
+        scope_stack.append(node_lines(compound) or current_scope())
+        try:
+            return _process_compound(
+                compound,
+                entry_probe,
+                entry_kind,
+                initial_covered,
+                entry_meta
+            )
+        finally:
+            scope_stack.pop()
+
+    def _process_compound(
+        compound,
+        entry_probe,
+        entry_kind,
+        initial_covered,
+        entry_meta
     ):
 
         covered = initial_covered
@@ -1457,7 +1674,8 @@ def collect_points(
 
             add_block_entry(
                 compound,
-                entry_kind
+                entry_kind,
+                meta=entry_meta
             )
 
             covered = True
@@ -1507,7 +1725,8 @@ def collect_points(
                     add(
                         get_begin(statement),
                         "ReturnBlock",
-                        "before-statement"
+                        "before-statement",
+                        meta=anchor_meta("block")
                     )
 
                 covered = False
@@ -1520,7 +1739,8 @@ def collect_points(
                     add(
                         get_begin(statement),
                         "BreakBlock",
-                        "before-statement"
+                        "before-statement",
+                        meta=anchor_meta("block")
                     )
 
                 covered = False
@@ -1533,7 +1753,8 @@ def collect_points(
                     add(
                         get_begin(statement),
                         "ContinueBlock",
-                        "before-statement"
+                        "before-statement",
+                        meta=anchor_meta("block")
                     )
 
                 covered = False
@@ -1564,6 +1785,7 @@ def collect_points(
 
         nonlocal main_found
         nonlocal current_function
+        nonlocal current_function_lines
 
         if not isinstance(node, dict):
             return
@@ -1612,7 +1834,13 @@ def collect_points(
                 ""
             )
             prev_function = current_function
+            prev_function_lines = current_function_lines
             current_function = function_name or prev_function
+            current_function_lines = node_lines(body)
+            signature_lines = (
+                offset_line(get_begin(node)),
+                offset_line(get_begin(body)),
+            )
 
             # =================================================
             # main()
@@ -1677,6 +1905,11 @@ def collect_points(
                     {
                         "argc": argc_name,
                         "argv": argv_name,
+                    },
+                    meta={
+                        "role": "entry",
+                        "region": current_function_lines,
+                        "signature": signature_lines,
                     }
                 )
 
@@ -1697,11 +1930,17 @@ def collect_points(
                     body,
                     entry_probe=True,
                     entry_kind="FunctionEntry",
-                    initial_covered=False
+                    initial_covered=False,
+                    entry_meta={
+                        "role": "entry",
+                        "region": current_function_lines,
+                        "signature": signature_lines,
+                    }
                 )
 
             # Don't process this function twice.
             current_function = prev_function
+            current_function_lines = prev_function_lines
             return
 
         for child in children(node):

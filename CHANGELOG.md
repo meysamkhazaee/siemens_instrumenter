@@ -4,6 +4,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-02
+
+### Fixed
+- Fault-predicate mapping (`run_test_scenarios.get_project_fault_markers`). A changed line with no marker on it was mapped to the nearest *preceding* marker in line order, which was often an `IfMerge` emitted inside the generated braces after an unbraced `return` (never executed; schedule v1/v4/v6, schedule2 v2/v3 had `cc = 0` everywhere), a marker in another function, or `P1` for comment-only and `#define` changes. Merge markers on the changed line were selected alongside statement-level ones.
+- The mapping is now structural and uses source + diff only: `enclosing_statement` (changed if/loop/switch condition -> condition and branch predicates; changed function signature -> function entry), `exact_line` (non-merge markers on the line), `definition_use` (macro/global definition -> its use sites), `nearest_fallback` (live dominating marker in the same function; also for deletions and commented-out code), `unmapped`; comment-only hunks are `cosmetic` and ignored.
+
+### Added
+- `fault_mapping` in `summary.json` and `metadata.json` (plus `fault_predicate_ids` and per-change `fault_mapping_rules` in `metadata.json`, and `fault_mapping` / `fault_predicate_ids` per change in `source_changes.json`).
+- Structural metadata on instrumentation points (`Point.meta`: role, owning statement and header lines, region, scope, function lines); it does not change the instrumented output.
+- `audit_fault_mapping.py`: compares stored vs current mapping per version and reports executed / CC counts.
+- `tests/test_fault_mapping.py`.
+
 ## [1.2.0] - 2026-11-24
 
 ### Added

@@ -215,16 +215,338 @@ def _collect_project_points(c_files: dict[str, Path], extra_args: list[str]):
     return all_points
 
 
-def _map_line_to_point(line_no: int, file_points: list, fallback_points: list):
-    """Map a source line number in a file to its exact or enclosing P-point."""
-    candidates = file_points if file_points else fallback_points
-    if not candidates:
+# ---------------------------------------------------------------------------
+# Fault mapping: changed faulty-source lines -> fault predicates (P-markers)
+#
+# The mapping uses only the faulty source, the diff against the reference
+# source and the static instrumentation points (never test outcomes or
+# traces). Rules per changed line, in order of preference (the names are
+# recorded per change and per version as ``fault_mapping``):
+#
+#   enclosing_statement  the line lies in the header (condition) of an
+#                        if / loop / switch statement: map to that statement's
+#                        condition and branch predicates (IfBlock/LoopHeader/
+#                        SwitchBlock, IfThen, IfElse, loop Body and Exit,
+#                        Case/Default entries; never IfMerge/SwitchExit).
+#                        A changed function signature (incl. K&R parameter
+#                        declarations) maps to the function's entry predicate.
+#   exact_line           statement-level (non-merge) predicates located on the
+#                        changed line itself.
+#   definition_use       the line is outside every function and defines a
+#                        macro or global variable: map every line that uses
+#                        the defined name(s) (transitively through other
+#                        macro / global definitions) with the rules above and
+#                        nearest_fallback.
+#   nearest_fallback     nothing on the line: the predicate that dominates the
+#                        line, i.e. the nearest enclosing/preceding predicate in
+#                        the same function whose block or branch contains it.
+#                        Also used for deletions and commented-out code (the
+#                        missing code would have run under that predicate).
+#   unmapped             no predicate could be derived.
+#
+# Per change only: ``cosmetic`` (blank/comment-only on both sides; ignored)
+# and ``header`` (header file; no predicate). The version-level rule is the
+# weakest rule over the non-cosmetic, non-header changes.
+# ---------------------------------------------------------------------------
+
+FAULT_MAPPING_RULES = (
+    "exact_line",
+    "enclosing_statement",
+    "definition_use",
+    "nearest_fallback",
+    "unmapped",
+)
+_MERGE_ROLES = {"merge", "exit"}
+_BRANCH_ROLES = {"cond", "then", "else", "body", "exit", "case"}
+_REGION_ROLES = {"entry", "block_entry", "then", "else", "body", "case"}
+_LINE_COMMENT_RE = re.compile(r"//.*$")
+_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.S)
+_STRING_RE = re.compile(r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'')
+_DEFINE_RE = re.compile(r"^\s*#\s*define\s+([A-Za-z_]\w*)")
+_GLOBAL_DECL_RE = re.compile(r"([A-Za-z_]\w*)\s*(?:\[[^\]]*\]\s*)*(?:=|;|,)")
+_IDENT_RE = re.compile(r"[A-Za-z_]\w*")
+
+
+def _weakest_rule(rules) -> str | None:
+    present = [r for r in rules if r in FAULT_MAPPING_RULES]
+    if not present:
         return None
-    exact = [p for p in candidates if p.line == line_no]
+    return max(present, key=FAULT_MAPPING_RULES.index)
+
+
+def _strip_comments_per_line(lines: list[str]) -> list[str]:
+    """Return the lines with comments and string/char literals blanked out.
+
+    Multi-line ``/* */`` comments are handled; line structure is preserved.
+    """
+    text = "\n".join(lines)
+    text = _BLOCK_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+    out = []
+    for line in text.split("\n"):
+        line = _STRING_RE.sub('""', line)
+        out.append(_LINE_COMMENT_RE.sub("", line))
+    return out
+
+
+def _is_trivial_line(text: str) -> bool:
+    """True for blank, comment-only or brace/semicolon-only lines."""
+    stripped = _BLOCK_COMMENT_RE.sub("", text or "")
+    stripped = _LINE_COMMENT_RE.sub("", stripped)
+    stripped = re.sub(r"/\*.*$|^.*?\*/", "", stripped)
+    return stripped.strip(" \t\r\n{};") == ""
+
+
+def _in_range(rng, line_no: int) -> bool:
+    return bool(rng) and rng[0] <= line_no <= rng[1]
+
+
+def _meta(p) -> dict:
+    return getattr(p, "meta", None) or {}
+
+
+def _wrapped_regions(file_points: list) -> dict[int, tuple[int, int]]:
+    """Map the end offset of every wrapped (unbraced) body to its line region.
+
+    ``after-statement`` markers (IfMerge / loop Exit / SwitchExit) whose offset
+    equals the end of a wrapped body are emitted *inside* the generated braces
+    by ``instrument_source``; structurally they belong to that body.
+    """
+    regions: dict[int, tuple[int, int]] = {}
+    for p in file_points:
+        if p.position == "wrap-statement" and isinstance(p.data, dict) and "end" in p.data:
+            region = _meta(p).get("region")
+            if region:
+                regions[p.data["end"]] = tuple(region)
+    return regions
+
+
+def _function_of_line(line_no: int, file_points: list):
+    for p in file_points:
+        fl = _meta(p).get("function_lines")
+        if _in_range(fl, line_no):
+            return tuple(fl)
+    return None
+
+
+def _dominating_point(line_no: int, file_points: list, wrapped, *, include_line: bool = False):
+    """Predicate dominating ``line_no``: the innermost/nearest point in the same
+    function whose block or branch contains the line.
+
+    Region-entry points (function/branch/body/case entries) count from the
+    start of their region, even when the marker itself is placed after leading
+    declarations. Anchor points (block/cond markers before a statement, merges
+    and loop exits after one) count from their own line and must precede the
+    line (or be on it when ``include_line``).
+    """
+    func_lines = _function_of_line(line_no, file_points)
+    if func_lines is None:
+        return None
+    best, best_key = None, None
+    for p in file_points:
+        meta = _meta(p)
+        fl = meta.get("function_lines")
+        if not fl or tuple(fl) != func_lines:
+            continue
+        role = meta.get("role")
+        if role in _REGION_ROLES and p.position != "after-statement":
+            region = meta.get("region")
+            if not _in_range(region, line_no):
+                continue
+            start = region[0]
+        else:
+            if p.line > line_no or (p.line == line_no and not include_line):
+                continue
+            scope = meta.get("scope")
+            if role in _MERGE_ROLES and p.position == "after-statement" and p.offset in wrapped:
+                scope = wrapped[p.offset]
+            if not _in_range(scope, line_no):
+                continue
+            start = p.line
+        key = (start, p.offset)
+        if best_key is None or key > best_key:
+            best, best_key = p, key
+    return best
+
+
+def map_line_to_fault_points(line_no: int, file_points: list, wrapped=None):
+    """Map one changed line inside a function to (points, rule)."""
+    if wrapped is None:
+        wrapped = _wrapped_regions(file_points)
+
+    # 1a. Changed condition/header of an if / loop / switch statement:
+    #     its branch predicates plus the predicate under which the condition
+    #     is evaluated (the statement's own IfBlock/LoopHeader/SwitchBlock, or
+    #     else the predicate dominating the statement), so that the false /
+    #     zero-iteration outcome of a changed condition is covered too.
+    stmts: dict[int, dict] = {}
+    header_points = {}
+    for p in file_points:
+        meta = _meta(p)
+        stmt = meta.get("stmt")
+        if not stmt or meta.get("role") not in _BRANCH_ROLES:
+            continue
+        if stmt.get("header_begin_line", 0) <= line_no <= stmt.get("header_end_line", -1):
+            stmts[stmt["id"]] = stmt
+            header_points[p.marker if p.marker is not None else id(p)] = p
+    if header_points:
+        for p in file_points:
+            # Statement-level markers physically on the changed line.
+            if p.line == line_no and _meta(p).get("role") not in _MERGE_ROLES:
+                header_points[p.marker if p.marker is not None else id(p)] = p
+        for sid, stmt in stmts.items():
+            if stmt.get("kind") == "DoStmt":
+                continue  # condition runs at the end of the body: Body covers it
+            own_cond = any(
+                _meta(p).get("role") == "cond" and (_meta(p).get("stmt") or {}).get("id") == sid
+                for p in file_points
+            )
+            if own_cond:
+                continue
+            before = [p for p in file_points if sid is not None and p.offset <= sid
+                      and (_meta(p).get("stmt") or {}).get("id") != sid]
+            dom = _dominating_point(stmt["begin_line"], before, wrapped, include_line=True)
+            if dom is not None:
+                header_points[dom.marker if dom.marker is not None else id(dom)] = dom
+        return sorted(header_points.values(), key=lambda p: p.offset), "enclosing_statement"
+
+    # 1b. Changed function signature / K&R parameter declarations.
+    for p in file_points:
+        meta = _meta(p)
+        sig = meta.get("signature")
+        if meta.get("role") == "entry" and sig and sig[0] <= line_no < sig[1]:
+            return [p], "enclosing_statement"
+
+    # 2. Statement-level predicates on the changed line itself (never merges).
+    exact = [p for p in file_points if p.line == line_no and _meta(p).get("role") not in _MERGE_ROLES]
     if exact:
-        return exact[0]
-    preceding = [p for p in candidates if p.line <= line_no]
-    return preceding[-1] if preceding else candidates[0]
+        return exact, "exact_line"
+
+    # 3. Dominating predicate in the same function.
+    dom = _dominating_point(line_no, file_points, wrapped)
+    if dom is not None:
+        return [dom], "nearest_fallback"
+    return [], "unmapped"
+
+
+def _defined_names(code_line: str) -> list[str]:
+    m = _DEFINE_RE.match(code_line)
+    if m:
+        return [m.group(1)]
+    if code_line.lstrip().startswith("#") or "(" in code_line:
+        # Other directives, prototypes and function headers define no data.
+        return []
+    # Global declaration: the declarator names (before '[', '=', ';', ',').
+    head = code_line.split("=", 1)[0] + ("=" if "=" in code_line else "")
+    return [n for n in _GLOBAL_DECL_RE.findall(head)]
+
+
+def _definition_use_points(line_nos: list[int], code_lines: list[str], file_points: list, wrapped):
+    """definition_use: map uses of macros / globals defined on ``line_nos``."""
+    names: set[str] = set()
+    for ln in line_nos:
+        if 0 < ln <= len(code_lines):
+            names.update(_defined_names(code_lines[ln - 1]))
+    if not names:
+        return [], []
+
+    # Transitively follow other global definitions that use these names.
+    use_lines: set[int] = set()
+    frontier = set(names)
+    seen_names = set(names)
+    while frontier:
+        pattern = re.compile(r"\b(?:" + "|".join(sorted(map(re.escape, frontier))) + r")\b")
+        frontier = set()
+        for idx, text in enumerate(code_lines, start=1):
+            if idx in line_nos or not pattern.search(text):
+                continue
+            if _function_of_line(idx, file_points) is not None:
+                use_lines.add(idx)
+                continue
+            m = _DEFINE_RE.match(text)
+            if m:
+                # A macro whose body references the name: its uses count too.
+                if pattern.search(text[m.end():]):
+                    new = {m.group(1)} - seen_names
+                else:
+                    new = set()
+            else:
+                new = set(_defined_names(text)) - seen_names
+            seen_names |= new
+            frontier |= new
+
+    chosen = {}
+    rules = []
+    for ln in sorted(use_lines):
+        pts, rule = map_line_to_fault_points(ln, file_points, wrapped)
+        rules.append(rule)
+        for p in pts:
+            chosen[p.marker if p.marker is not None else id(p)] = p
+    return sorted(chosen.values(), key=lambda p: p.offset), rules
+
+
+def map_hunk_to_fault_points(
+    faulty_line_list: list[int],
+    faulty_lines: list[str],
+    file_points: list,
+    *,
+    deletion: bool = False,
+    reference_text: list[str] | None = None,
+):
+    """Map one diff hunk to (sorted points, rule).
+
+    * Blank/comment/brace-only lines are ignored when the hunk also changes
+      real code; a hunk that is blank/comment-only on both sides is
+      ``cosmetic`` and maps to nothing.
+    * A pure deletion, or code that was commented out, is anchored on the gap:
+      the missing code would have run under the predicate dominating it.
+    * Lines outside every function go through ``definition_use``.
+    """
+    wrapped = _wrapped_regions(file_points)
+    code_lines = _strip_comments_per_line(faulty_lines)
+
+    def _text(line_no):
+        return faulty_lines[line_no - 1] if 0 < line_no <= len(faulty_lines) else ""
+
+    faulty_side_trivial = all(_is_trivial_line(_text(ln)) for ln in faulty_line_list) or deletion
+    reference_trivial = all(_is_trivial_line(t) for t in (reference_text or []))
+    if faulty_side_trivial and reference_trivial:
+        return [], "cosmetic"
+
+    if faulty_side_trivial:
+        # Deletion / commented-out code: dominator of the gap.
+        anchor = faulty_line_list[0] if faulty_line_list else 1
+        dom = _dominating_point(anchor, file_points, wrapped, include_line=deletion)
+        if dom is not None:
+            return [dom], "nearest_fallback"
+        pts, rule = map_line_to_fault_points(anchor, file_points, wrapped)
+        return pts, rule
+
+    lines = [ln for ln in faulty_line_list if not _is_trivial_line(_text(ln))]
+    chosen: dict[int, object] = {}
+    rules = []
+    global_lines = []
+    for ln in lines:
+        if _function_of_line(ln, file_points) is None:
+            sig_hit = any(
+                _meta(p).get("role") == "entry"
+                and _meta(p).get("signature")
+                and _meta(p)["signature"][0] <= ln < _meta(p)["signature"][1]
+                for p in file_points
+            )
+            if not sig_hit:
+                global_lines.append(ln)
+                continue
+        pts, rule = map_line_to_fault_points(ln, file_points, wrapped)
+        rules.append(rule)
+        for p in pts:
+            chosen[p.marker if p.marker is not None else id(p)] = p
+    if global_lines:
+        pts, use_rules = _definition_use_points(global_lines, code_lines, file_points, wrapped)
+        rules.append("definition_use" if pts else "unmapped")
+        for p in pts:
+            chosen[p.marker if p.marker is not None else id(p)] = p
+    points = sorted(chosen.values(), key=lambda p: p.offset)
+    return points, (_weakest_rule(rules) or "unmapped")
 
 
 def get_project_fault_markers(
@@ -264,30 +586,28 @@ def get_project_fault_markers(
 
             orig_start = i1 + 1
             orig_end = max(orig_start, i2) if i2 > i1 else i1
-            if j2 > j1:
+            deletion = not (j2 > j1)
+            if not deletion:
                 faulty_line_list = list(range(j1 + 1, j2 + 1))
-                anchor_line = j1 + 1
             else:
                 # Pure deletion relative to orig: anchor on nearest surviving line in faulty
                 faulty_line_list = [max(1, j1)] if faulty_lines else []
-                anchor_line = max(1, j1)
 
-            # Collect all exact point matches across changed faulty lines; fall back to anchor line if none match.
-            matched_points = [
-                pt
-                for line_no in faulty_line_list
-                for pt in file_points
-                if pt.line == line_no
-            ]
-            if matched_points:
-                fault_markers.update(pt.marker for pt in matched_points)
-                p_cand = matched_points[0]
-            else:
-                p_cand = _map_line_to_point(anchor_line, file_points, all_points)
-                if p_cand:
-                    fault_markers.add(p_cand.marker)
+            # Map by source structure only (see map_hunk_to_fault_points);
+            # never by test outcomes or traces.
+            hunk_points, rule = map_hunk_to_fault_points(
+                faulty_line_list,
+                faulty_lines,
+                file_points,
+                deletion=deletion,
+                reference_text=orig_lines[i1:i2],
+            )
+            fault_markers.update(pt.marker for pt in hunk_points)
+            p_cand = hunk_points[0] if hunk_points else None
 
             fault_details.append({
+                "fault_mapping": rule,
+                "fault_predicate_ids": sorted(pt.marker for pt in hunk_points),
                 "file": rel_c,
                 "header": False,
                 "type": tag,
@@ -298,9 +618,10 @@ def get_project_fault_markers(
                 "faulty_text": faulty_lines[j1:j2],
                 "p_marker": p_cand.marker if p_cand else None,
                 "p_str": (
-                    f"P{p_cand.marker} ({rel_c}:{p_cand.line}, {p_cand.kind})"
-                    if p_cand
-                    else "Unknown"
+                    ", ".join(f"P{p.marker} ({rel_c}:{p.line}, {p.kind})" for p in hunk_points)
+                    + f" [{rule}]"
+                    if hunk_points
+                    else f"Unknown [{rule}]"
                 ),
             })
 
@@ -318,6 +639,8 @@ def get_project_fault_markers(
             if tag == "equal":
                 continue
             fault_details.append({
+                "fault_mapping": "header",
+                "fault_predicate_ids": [],
                 "file": rel_h,
                 "header": True,
                 "type": tag,
@@ -331,6 +654,24 @@ def get_project_fault_markers(
             })
 
     return fault_markers, fault_details, all_points
+
+
+def fault_mapping_summary(fault_details: list[dict]) -> str:
+    """Version-level mapping rule: the weakest rule over all changes.
+
+    Header-only changes give "header"; a mix of header and source changes is
+    summarised by the source changes (the header part is recorded per change).
+    """
+    source_rules = [
+        fd.get("fault_mapping")
+        for fd in fault_details
+        if not fd.get("header") and fd.get("fault_mapping") != "cosmetic"
+    ]
+    if source_rules:
+        return _weakest_rule(source_rules) or "unmapped"
+    if any(fd.get("header") for fd in fault_details):
+        return "header"
+    return "unmapped"
 
 
 def get_fault_markers(orig_source: Path, faulty_source: Path):
@@ -745,11 +1086,14 @@ def execute_version_tests(
             "reference_text": fd.get("orig_text", []),
             "faulty_text": fd.get("faulty_text", []),
             "header": bool(fd.get("header", False)),
+            "fault_mapping": fd.get("fault_mapping"),
+            "fault_predicate_ids": list(fd.get("fault_predicate_ids", [])),
         })
     source_changes_file.write_text(json.dumps(changes_list, indent=2), encoding="utf-8")
 
     # 5. metadata.json
     v_num = int(version_name.lstrip("v"))
+    fault_mapping = fault_mapping_summary(fault_details)
     metadata_file = results_ver_dir / "metadata.json"
     metadata_file.write_text(json.dumps({
         "benchmark": suite_name,
@@ -760,6 +1104,9 @@ def execute_version_tests(
         "source_files": list(faulty_sources["c_files"].keys()),
         "orig_source": str(orig_dir),
         "faulty_source": str(faulty_dir),
+        "fault_predicate_ids": sorted(fault_markers),
+        "fault_mapping": fault_mapping,
+        "fault_mapping_rules": [fd.get("fault_mapping") for fd in fault_details],
     }, indent=2), encoding="utf-8")
 
     # 6. summary.json
@@ -791,6 +1138,7 @@ def execute_version_tests(
         "min_trace_events": min(trace_lengths, default=0),
         "fault_predicates": [f"P{m}" for m in sorted(fault_markers)],
         "fault_predicate_ids": sorted(fault_markers),
+        "fault_mapping": fault_mapping,
         "counts": {
             "pass_clean": n_pass,
             "coincidental_correct": n_cc,
