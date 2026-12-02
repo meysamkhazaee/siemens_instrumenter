@@ -4,6 +4,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.2] - 2026-12-02
+
+### Fixed
+- Universe parsing treated quoted `'<'` / `'>...'` arguments as shell redirections. In replace, 66 of 5,542 tests ran with wrong arguments: 56 lost a quoted argument starting with `>` or `<` (dropped as an output redirection), and 10 with a literal `'<'` argument took that `<` as the stdin redirection and passed the real input file as an argument. Command lines are now split shell-style with quoting tracked, and only unquoted `<`, `>`, `>>`, `2>&1`, ... are redirections.
+
 ## [1.4.1] - 2026-12-02
 
 ### Fixed

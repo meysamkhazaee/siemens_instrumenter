@@ -68,6 +68,23 @@ class DeterministicExecutionTests(unittest.TestCase):
         src = inspect_source(rts.run_single_test_pair)
         self.assertIn('else b""', src)
 
+    def test_quoted_redirection_characters_are_literal_arguments(self):
+        import run_test_scenarios as rts
+
+        cases = {
+            "'%@@' '<' < input/ruin.1961": (["%@@", "<"], "input/ruin.1961"),
+            "'[^|]' '>' < input/ruin.1301": (["[^|]", ">"], "input/ruin.1301"),
+            "'%@@?$' '>A(' < input/ruin.751": (["%@@?$", ">A("], "input/ruin.751"),
+            "'$-*[^0-9]' '&@n'< temp-test/201.inp.90.3": (["$-*[^0-9]", "&@n"], "temp-test/201.inp.90.3"),
+            "'@@'\\''Z(T[TC' '<' < x": (["@@'Z(T[TC", "<"], "x"),
+            "< newtst1.tst": ([], "newtst1.tst"),
+            "a b<in.txt": (["a", "b"], "in.txt"),
+            "prog x > out 2>&1": (["prog", "x"], None),
+            '"a<b" c': (["a<b", "c"], None),
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(rts._split_redirections(rts._shell_words(raw)), expected, raw)
+
 
 def inspect_source(fn):
     import inspect

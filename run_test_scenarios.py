@@ -112,6 +112,100 @@ def _strip_shell_redirections(tokens: list[str]) -> tuple[list[str], str | None]
     return cleaned_args, stdin_rel
 
 
+def _shell_words(raw: str) -> list[tuple[str, bool]]:
+    """Split a command line like a POSIX shell: (word, quoted) pairs.
+
+    ``quoted`` is True if any part of the word was quoted or escaped, so a
+    quoted ``'<'`` or ``'>x'`` is a literal argument, never a redirection.
+    Unquoted ``<``/``>`` characters start a new word (``<file`` -> ``<``,
+    ``file``). Raises ValueError on an unterminated quote.
+    """
+    words: list[tuple[str, bool]] = []
+    cur: list[str] = []
+    quoted = False
+    in_word = False
+    i, n = 0, len(raw)
+
+    def flush():
+        nonlocal cur, quoted, in_word
+        if in_word:
+            words.append(("".join(cur), quoted))
+        cur, quoted, in_word = [], False, False
+
+    while i < n:
+        c = raw[i]
+        if c in " \t":
+            flush()
+            i += 1
+        elif c == "'":
+            j = raw.find("'", i + 1)
+            if j < 0:
+                raise ValueError("unterminated quote")
+            cur.append(raw[i + 1:j])
+            quoted = in_word = True
+            i = j + 1
+        elif c == '"':
+            j = i + 1
+            buf = []
+            while j < n and raw[j] != '"':
+                if raw[j] == "\\" and j + 1 < n and raw[j + 1] in '"\\$`':
+                    buf.append(raw[j + 1])
+                    j += 2
+                    continue
+                buf.append(raw[j])
+                j += 1
+            if j >= n:
+                raise ValueError("unterminated quote")
+            cur.append("".join(buf))
+            quoted = in_word = True
+            i = j + 1
+        elif c == "\\" and i + 1 < n:
+            cur.append(raw[i + 1])
+            quoted = in_word = True
+            i += 2
+        elif c in "<>":
+            # Unquoted operator: [fd]< / [fd]> / >> / >& ; an unquoted fd
+            # number right before it stays attached.
+            if in_word and (quoted or not "".join(cur).isdigit()):
+                flush()
+            j = i + 1
+            if j < n and raw[j] in ">&":
+                j += 1
+                if raw[j - 1] == "&":
+                    while j < n and raw[j].isdigit():
+                        j += 1
+            cur.append(raw[i:j])
+            in_word = True
+            flush()
+            i = j
+        else:
+            cur.append(c)
+            in_word = True
+            i += 1
+    flush()
+    return words
+
+
+def _split_redirections(words: list[tuple[str, bool]]) -> tuple[list[str], str | None]:
+    """Unquoted redirection operators: '< file' -> stdin; output ones dropped."""
+    args: list[str] = []
+    stdin_rel: str | None = None
+    idx = 0
+    while idx < len(words):
+        tok, quoted = words[idx]
+        if not quoted and re.fullmatch(r"\d*<", tok):
+            if idx + 1 < len(words):
+                stdin_rel = words[idx + 1][0]
+            idx += 2
+            continue
+        if not quoted and re.fullmatch(r"(?:\d*|&)>>?(?:&\d*)?", tok):
+            idx += 1 if "&" in tok[1:] else 2
+            continue
+        args.append(tok)
+        idx += 1
+    return args, stdin_rel
+
+
 def parse_universe_tests(universe_file: Path, *asset_roots: Path):
     """Parse Siemens or SIR universe files into executable test descriptors."""
     if not universe_file.is_file():
@@ -140,26 +234,10 @@ def parse_universe_tests(universe_file: Path, *asset_roots: Path):
                 elif tag == "I" and body:
                     stdin_rel = body
         else:
-            if "<" in raw and not re.search(r"['\"].*<.*['\"]", raw):
-                arg_part, stdin_part = raw.rsplit("<", 1)
-                # Keep any trailing redirection after stdin_part stripped
-                try:
-                    stdin_tokens = shlex.split(stdin_part.strip())
-                except Exception:
-                    stdin_tokens = stdin_part.strip().split()
-                if stdin_tokens:
-                    stdin_rel = stdin_tokens[0]
-                try:
-                    raw_tokens = shlex.split(arg_part.strip()) if arg_part.strip() else []
-                except Exception:
-                    raw_tokens = arg_part.strip().split()
-                arg_tokens, _ = _strip_shell_redirections(raw_tokens)
-            else:
-                try:
-                    raw_tokens = shlex.split(raw)
-                except Exception:
-                    raw_tokens = raw.split()
-                arg_tokens, stdin_rel = _strip_shell_redirections(raw_tokens)
+            try:
+                arg_tokens, stdin_rel = _split_redirections(_shell_words(raw))
+            except ValueError:
+                arg_tokens, stdin_rel = _strip_shell_redirections(raw.split())
 
         stdin_file = (
             _resolve_input_path(stdin_rel, asset_roots, allow_bare_filename=True)
