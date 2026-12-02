@@ -17,6 +17,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import threading
 import zipfile
@@ -612,6 +613,35 @@ def run_c_compile(cmd: list[str]) -> subprocess.CompletedProcess:
     if retry.returncode == 0:
         return retry
     return result
+
+
+def merge_summary_records(existing, new_records, key=lambda r: (r.get("repo"), r.get("version"))):
+    """Merge per-(repo, version) summary records; new records replace old ones with the same key."""
+    merged = {}
+    for record in list(existing or []) + list(new_records or []):
+        if isinstance(record, dict):
+            merged[key(record)] = record
+    return sorted(
+        merged.values(),
+        key=lambda r: (str(r.get("repo", "")), natural_sort_key(str(r.get("version", "")))),
+    )
+
+
+def load_json_or_none(path: Path):
+    """Read a JSON file; return None if it is absent or unreadable."""
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def enable_line_buffered_stdout() -> None:
+    """Flush progress output per line even when stdout is redirected (e.g. nohup)."""
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(line_buffering=True)
+        except (AttributeError, ValueError):
+            pass
 
 
 def detect_compile_flags(h_files: dict[str, Path], source_dirs: list[Path]) -> list[str]:

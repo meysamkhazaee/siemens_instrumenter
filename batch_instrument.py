@@ -82,6 +82,33 @@ def discover_targets(siemens_base: Path, repo_filter=None):
     return targets
 
 
+def merge_instrumentation_summary(existing, results, duration_sec, target_repos):
+    """Merge this invocation's results into a previous instrumentation summary.
+
+    Results are keyed by (repo, version); re-instrumented targets replace older
+    entries, other repos' entries are kept.  Totals are recomputed over the
+    merged results; ``duration_sec`` accumulates across invocations.
+    """
+    previous = existing if isinstance(existing, dict) else {}
+    merged = repos.merge_summary_records(previous.get("results"), results)
+    succeeded = sum(1 for r in merged if r.get("success"))
+    invocations = list(previous.get("invocations") or [])
+    invocations.append({
+        "repos": list(target_repos),
+        "total": len(results),
+        "succeeded": sum(1 for r in results if r.get("success")),
+        "duration_sec": duration_sec,
+    })
+    return {
+        "total": len(merged),
+        "succeeded": succeeded,
+        "failed": len(merged) - succeeded,
+        "duration_sec": round(float(previous.get("duration_sec") or 0.0) + duration_sec, 2),
+        "invocations": invocations,
+        "results": merged,
+    }
+
+
 def find_empty_requested_repos(targets, requested_repos):
     """Return explicitly requested repos for which no faulty version was discovered."""
     with_versions = {t["repo"] for t in targets if t["version"] != "orig"}
@@ -287,6 +314,7 @@ def main():
     )
 
     args = parser.parse_args()
+    repos.enable_line_buffered_stdout()
 
     input_dir = Path(args.input_dir).resolve()
     output_dir = Path(args.output_dir).resolve()
@@ -375,13 +403,9 @@ def main():
 
     summary_path = output_dir / "instrumentation_summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_data = {
-        "total": len(results),
-        "succeeded": success_count,
-        "failed": fail_count,
-        "duration_sec": total_time,
-        "results": sorted(results, key=lambda r: (r["repo"], natural_sort_key(r["version"]))),
-    }
+    summary_data = merge_instrumentation_summary(
+        repos.load_json_or_none(summary_path), results, total_time, target_repos
+    )
     summary_path.write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
     print(f"Summary report written to: {summary_path}")
 

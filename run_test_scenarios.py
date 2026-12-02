@@ -880,6 +880,7 @@ def main():
     )
 
     args = parser.parse_args()
+    repos.enable_line_buffered_stdout()
 
     input_base = Path(args.input_dir).resolve()
     siemens_base = Path(args.siemens_dir).resolve()
@@ -964,7 +965,11 @@ def main():
 
     summary_path = results_base / "execution_summary.json"
     summary_path.parent.mkdir(parents=True, exist_ok=True)
-    summary_path.write_text(json.dumps(all_summaries, indent=2), encoding="utf-8")
+    previous = repos.load_json_or_none(summary_path)
+    merged_summaries = repos.merge_summary_records(
+        previous if isinstance(previous, list) else [], all_summaries
+    )
+    summary_path.write_text(json.dumps(merged_summaries, indent=2), encoding="utf-8")
 
     readme_src = Path(__file__).resolve().parent.parent / "DATASET_FORMAT_README.md"
     readme_dst = results_base / "DATASET_README.md"

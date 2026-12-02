@@ -146,5 +146,48 @@ class RepoSelectionTests(unittest.TestCase):
             self.assertNotIn("space", err.getvalue())
 
 
+class SummaryMergeTests(unittest.TestCase):
+    def test_instrumentation_summary_merges_across_invocations(self):
+        first = batch_instrument.merge_instrumentation_summary(
+            None,
+            [{"repo": "tcas", "version": "v1", "success": True},
+             {"repo": "tcas", "version": "orig", "success": True}],
+            2.0, ["tcas"],
+        )
+        second = batch_instrument.merge_instrumentation_summary(
+            first,
+            [{"repo": "replace", "version": "v1", "success": False},
+             {"repo": "tcas", "version": "v1", "success": True, "rerun": True}],
+            1.5, ["replace", "tcas"],
+        )
+        keys = [(r["repo"], r["version"]) for r in second["results"]]
+        self.assertEqual(sorted(keys), sorted([("replace", "v1"), ("tcas", "orig"), ("tcas", "v1")]))
+        self.assertEqual(second["total"], 3)
+        self.assertEqual(second["succeeded"], 2)
+        self.assertEqual(second["failed"], 1)
+        self.assertEqual(second["duration_sec"], 3.5)
+        self.assertEqual(len(second["invocations"]), 2)
+        tcas_v1 = next(r for r in second["results"] if r["repo"] == "tcas" and r["version"] == "v1")
+        self.assertTrue(tcas_v1.get("rerun"))
+
+    def test_execution_summary_records_merge_by_repo_version(self):
+        merged = repos.merge_summary_records(
+            [{"repo": "tcas", "version": "v2", "n_fail": 1}, {"repo": "tcas", "version": "v10"}],
+            [{"repo": "tcas", "version": "v2", "n_fail": 5}, {"repo": "replace", "version": "v1"}],
+        )
+        self.assertEqual(
+            [(r["repo"], r["version"]) for r in merged],
+            [("replace", "v1"), ("tcas", "v2"), ("tcas", "v10")],
+        )
+        self.assertEqual(merged[1]["n_fail"], 5)
+
+    def test_load_json_or_none_handles_missing_and_corrupt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.json"
+            self.assertIsNone(repos.load_json_or_none(path))
+            path.write_text("{not json", encoding="utf-8")
+            self.assertIsNone(repos.load_json_or_none(path))
+
+
 if __name__ == "__main__":
     unittest.main()
