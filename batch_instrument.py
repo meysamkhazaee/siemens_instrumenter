@@ -82,6 +82,16 @@ def discover_targets(siemens_base: Path, repo_filter=None):
     return targets
 
 
+def find_empty_requested_repos(targets, requested_repos):
+    """Return explicitly requested repos for which no faulty version was discovered."""
+    with_versions = {t["repo"] for t in targets if t["version"] != "orig"}
+    empty = []
+    for repo_id in requested_repos:
+        if repo_id not in with_versions and repo_id not in empty:
+            empty.append(repo_id)
+    return empty
+
+
 def instrument_single_target(target, output_base: Path, compiler: str, compile_exe: bool = True):
     """Instrument a single-file or multi-file C target and deploy to destination paths."""
     repo = target["repo"]
@@ -307,6 +317,13 @@ def main():
         repo_counts[t["repo"]] = repo_counts.get(t["repo"], 0) + 1
     for r_id, count in sorted(repo_counts.items()):
         print(f"  - {r_id:<14}: {count} versions")
+    empty_requested = find_empty_requested_repos(targets, args.repos or [])
+    for r_id in empty_requested:
+        print(
+            f"[WARN] {r_id}: no versions discovered under {input_dir} "
+            "(missing or empty benchmark data?)",
+            file=sys.stderr,
+        )
     print("-" * 60)
 
     start_all = time.time()
@@ -359,7 +376,9 @@ def main():
     summary_path.write_text(json.dumps(summary_data, indent=2), encoding="utf-8")
     print(f"Summary report written to: {summary_path}")
 
-    return 0 if fail_count == 0 else 1
+    if empty_requested:
+        print(f"[WARN] Requested repos without versions: {', '.join(empty_requested)}", file=sys.stderr)
+    return 0 if fail_count == 0 and not empty_requested else 1
 
 
 if __name__ == "__main__":

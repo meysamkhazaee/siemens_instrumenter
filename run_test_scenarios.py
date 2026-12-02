@@ -898,11 +898,13 @@ def main():
     print("=" * 70)
 
     all_summaries = []
+    empty_requested: list[str] = []
 
     for r_name in target_repos:
         r_dir = siemens_base / r_name
         if not r_dir.is_dir():
-            print(f"[-] Repo directory not found: {r_dir}")
+            print(f"[WARN] {r_name}: instrumented repo directory not found: {r_dir}", file=sys.stderr)
+            empty_requested.append(r_name)
             continue
 
         v_names_set = {
@@ -920,6 +922,10 @@ def main():
                     if d.is_dir() and re.match(r"^v\d+$", d.name)
                 )
         v_names = sorted(v_names_set, key=natural_sort_key)
+        if not v_names:
+            print(f"[WARN] {r_name}: no instrumented versions found under {r_dir}", file=sys.stderr)
+            empty_requested.append(r_name)
+            continue
 
         target_versions = v_names if args.version == "all" else [args.version]
         repo_orig_cache = {}
@@ -959,6 +965,9 @@ def main():
     print("\n" + "=" * 70)
     print(f" All executions finished! Summary written to: {summary_path}")
     print("=" * 70)
+    if empty_requested:
+        print(f"[WARN] Requested repos without versions: {', '.join(empty_requested)}", file=sys.stderr)
+        return 1
     return 0
 
 
