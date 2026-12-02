@@ -307,9 +307,11 @@ def _meta(p) -> dict:
 def _wrapped_regions(file_points: list) -> dict[int, tuple[int, int]]:
     """Map the end offset of every wrapped (unbraced) body to its line region.
 
-    ``after-statement`` markers (IfMerge / loop Exit / SwitchExit) whose offset
-    equals the end of a wrapped body are emitted *inside* the generated braces
-    by ``instrument_source``; structurally they belong to that body.
+    Up to v1.3.0 ``instrument_source`` emitted ``after-statement`` markers
+    (IfMerge / loop Exit / SwitchExit) whose offset equals the end of a wrapped
+    body *inside* the generated braces. Since v1.4.0 they are emitted after
+    the closing brace, so they belong to the scope of their owning statement
+    (``meta['scope']``) and this map is informational only.
     """
     regions: dict[int, tuple[int, int]] = {}
     for p in file_points:
@@ -356,9 +358,9 @@ def _dominating_point(line_no: int, file_points: list, wrapped, *, include_line:
         else:
             if p.line > line_no or (p.line == line_no and not include_line):
                 continue
+            # Merge/exit markers are placed after the whole statement
+            # (outside generated braces), so their own scope applies.
             scope = meta.get("scope")
-            if role in _MERGE_ROLES and p.position == "after-statement" and p.offset in wrapped:
-                scope = wrapped[p.offset]
             if not _in_range(scope, line_no):
                 continue
             start = p.line

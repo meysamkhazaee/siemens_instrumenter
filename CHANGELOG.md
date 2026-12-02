@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-02
+
+### Fixed
+- Placement of after-statement markers (`IfMerge`, loop `*Exit`, `SwitchExit`) in `instrument_source`. They were emitted *inside* the braces generated around an unbraced body, so the `IfMerge` after `if (c) return x;` was dead code and the `Exit` of an unbraced loop fired on every iteration. They are now emitted after the generated closing brace of their own statement (innermost statement first), so a merge runs when control reaches the statement after the if/switch and a loop exit runs once when the loop terminates normally. Fully braced code is instrumented exactly as before.
+- Merge/exit markers of different statements that end at the same byte offset (e.g. `for (...) for (...) x;`, `if (a) while (b) x;`) were collapsed into one marker; each statement now keeps its own.
+- Fault mapping: merge/exit markers use the scope of their owning statement (the v1.3.0 dead-merge workaround is no longer needed and is inactive).
+
+### Added
+- `tests/test_marker_placement.py` (instrument, compile and run: unbraced if-return, unbraced/zero-iteration loops, nested unbraced bodies, else-if chains, switch).
+- `check_behavioral_equivalence.py`: runs every universe test against the uninstrumented and the instrumented binary of a target and compares stdout, files written and exit codes.
+
 ## [1.3.0] - 2026-12-02
 
 ### Fixed

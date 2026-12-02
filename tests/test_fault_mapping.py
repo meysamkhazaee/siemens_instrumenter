@@ -58,28 +58,33 @@ Ele *find_nth(List *f_list, int n)
 
 @unittest.skipUnless(HAVE_CLANG, "clang is required")
 class FaultMappingTests(unittest.TestCase):
-    def test_loop_condition_maps_to_loop_not_dead_merge(self):
-        # schedule v1: the loop header changes; the old mapping took the
-        # IfMerge of the preceding `if (...) return` (emitted inside the
-        # generated braces after the return, so never executed).
+    def test_loop_condition_maps_to_loop_and_live_merge(self):
+        # schedule v1: the loop header changes. Up to v1.3.0 the IfMerge of
+        # the preceding `if (...) return` was emitted inside the generated
+        # braces after the return (dead); since v1.4.0 it follows the closing
+        # brace and is the live predicate the loop condition is evaluated under.
         faulty = FIND_NTH.replace("f_ele && (i<n)", "f_list->first && (i<n)")
         markers, details, pts = _map(FIND_NTH, faulty)
         kinds = _kinds(markers, pts)
         self.assertIn((12, "ForStmtBody"), kinds)
         self.assertIn((12, "ForStmtExit"), kinds)
-        self.assertNotIn("IfMerge", {k for _, k in kinds})
-        # Condition evaluation is dominated by the function entry (the merge
-        # of the early return is not live). Non-K&R C places block-entry
-        # markers right after the opening brace.
-        self.assertIn((4, "FunctionEntry"), kinds)
+        self.assertIn((9, "IfMerge"), kinds)
+        self.assertNotIn((4, "FunctionEntry"), kinds)
         self.assertEqual(details[0]["fault_mapping"], "enclosing_statement")
         self.assertEqual(rts.fault_mapping_summary(details), "enclosing_statement")
 
-    def test_statement_after_early_return_skips_dead_merge(self):
+    def test_statement_after_early_return_maps_to_live_merge(self):
         faulty = FIND_NTH.replace("    f_ele = f_list->first;", "    f_ele = 0;")
         markers, details, pts = _map(FIND_NTH, faulty)
-        self.assertEqual(_kinds(markers, pts), [(4, "FunctionEntry")])
+        self.assertEqual(_kinds(markers, pts), [(9, "IfMerge")])
         self.assertEqual(details[0]["fault_mapping"], "nearest_fallback")
+
+    def test_unbraced_loop_body_change_maps_to_body_not_exit(self):
+        # The Exit of an unbraced loop follows the generated body braces, so
+        # a change in the body is dominated by the Body predicate.
+        faulty = FIND_NTH.replace("\tf_ele = f_ele->next;", "\tf_ele = f_ele;")
+        markers, details, pts = _map(FIND_NTH, faulty)
+        self.assertEqual([k for _, k in _kinds(markers, pts)], ["ForStmtBody"])
 
     def test_exact_line_never_selects_merge_on_same_line(self):
         orig = (

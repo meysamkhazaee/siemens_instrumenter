@@ -799,6 +799,13 @@ def collect_points(
             position,
         )
 
+        if position == "after-statement":
+            # Nested statements can end at the same byte offset
+            # (`for (...) for (...) x;`); each keeps its own merge/exit.
+            key += (
+                ((meta or {}).get("stmt") or {}).get("id"),
+            )
+
         if key in seen:
             return
 
@@ -1968,14 +1975,43 @@ def collect_points(
 # Remove duplicate physical locations
 # ============================================================
 
+def _owning_statement(point):
+
+    return ((getattr(point, "meta", None) or {}).get("stmt") or {}).get("id")
+
+
 def remove_physical_duplicates(points):
 
+    # One marker per physical location. After-statement markers
+    # (IfMerge / loop Exit / SwitchExit) of different statements that
+    # end at the same offset are different locations: instrument_source
+    # emits each one after the generated body of its own statement.
     result = []
     used_offsets = set()
+    after_offsets = set()
+    used_after = set()
 
     for point in points:
 
         if point.offset in used_offsets:
+            continue
+
+        if point.position == "after-statement":
+
+            key = (
+                point.offset,
+                _owning_statement(point),
+            )
+
+            if key in used_after:
+                continue
+
+            used_after.add(key)
+            after_offsets.add(point.offset)
+            result.append(point)
+            continue
+
+        if point.offset in after_offsets:
             continue
 
         used_offsets.add(
@@ -2256,7 +2292,11 @@ def instrument_source(
     start_marker=1
 ):
 
-    insertions = []
+    # (offset, -statement_begin, rank, bytes): closing braces and
+    # after-statement markers.
+    enders = []
+    # (offset, bytes): everything inserted before code at ``offset``.
+    starters = []
 
     # P1, P2, P3... (or starting from start_marker for multi-file builds)
     for marker, point in enumerate(
@@ -2378,15 +2418,13 @@ def instrument_source(
                 + "}"
             )
 
-            # Closing brace.
-            #
-            # Priority 2 ensures that at the same original byte offset,
-            # loop-exit markers (priority 1) appear inside the closing brace,
-            # and the closing brace appears immediately before any subsequent else.
-            insertions.append(
+            # Closing brace of the generated body. It belongs to the
+            # wrapped statement that starts at ``offset``.
+            enders.append(
                 (
                     body_end,
-                    2,
+                    -offset,
+                    1,
                     closing.encode("utf-8")
                 )
             )
@@ -2396,13 +2434,58 @@ def instrument_source(
         else:
             continue
 
-        insertions.append(
+        if point.position == "after-statement":
+            # IfMerge / loop Exit / SwitchExit run when control leaves the
+            # owning statement, i.e. after the closing brace of every body
+            # generated inside that statement.
+            stmt_begin = (point.meta.get("stmt") or {}).get("id")
+            if stmt_begin is None:
+                stmt_begin = -1
+            enders.append(
+                (
+                    offset,
+                    -stmt_begin,
+                    0,
+                    text.encode("utf-8")
+                )
+            )
+            continue
+
+        starters.append(
             (
                 offset,
-                1,
                 text.encode("utf-8")
             )
         )
+
+    # ========================================================
+    # Combine insertions per original byte offset.
+    #
+    # Text that ends a statement (generated closing braces and
+    # after-statement markers) comes first, innermost statement
+    # first: a statement starting later in the source is nested
+    # inside one starting earlier. For the same statement its
+    # after-statement marker precedes the closing brace of a body
+    # that wraps it, so e.g.
+    #
+    #     if (a) while (b) x++;    ->
+    #     if (a) { P; while (b) { P; x++; } P_exit; } P_merge;
+    #
+    # and the merge after `if (c) return x;` is reachable.
+    # Text that starts a statement follows, in the original
+    # (reverse insertion) order.
+    # ========================================================
+
+    by_offset = {}
+
+    for offset, inner, rank, data in sorted(
+        enders,
+        key=lambda item: (item[0], item[1], item[2])
+    ):
+        by_offset.setdefault(offset, []).append(data)
+
+    for offset, data in reversed(starters):
+        by_offset.setdefault(offset, []).append(data)
 
     # ========================================================
     # Apply backwards.
@@ -2413,22 +2496,11 @@ def instrument_source(
 
     output = source_data
 
-    for (
-        offset,
-        priority,
-        data
-    ) in sorted(
-        insertions,
-        key=lambda item: (
-            item[0],
-            item[1]
-        ),
-        reverse=True
-    ):
+    for offset in sorted(by_offset, reverse=True):
 
         output = (
             output[:offset]
-            + data
+            + b"".join(by_offset[offset])
             + output[offset:]
         )
 
