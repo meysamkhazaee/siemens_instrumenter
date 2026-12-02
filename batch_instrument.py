@@ -211,7 +211,7 @@ def instrument_single_target(target, output_base: Path, compiler: str, compile_e
                     dest_include_flags.append("-DHAVE_CONFIG_H")
 
                 cmd = [repos.find_gcc(), "-std=gnu89", "-w", *compiled_inputs, "-o", str(exe_file), *dest_include_flags, "-lm"]
-                comp_res = subprocess.run(cmd, capture_output=True, text=True)
+                comp_res = repos.run_c_compile(cmd)
                 if comp_res.returncode != 0:
                     compile_ok = False
                     compile_err = comp_res.stderr

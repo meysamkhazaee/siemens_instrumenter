@@ -82,7 +82,7 @@ def verify_equivalence_uninstrumented_vs_instrumented(
                 include_dirs.append(inc)
         cflags = repos.detect_compile_flags(orig_sources["h_files"], include_dirs)
         cmd_compile = [repos.find_gcc(), "-std=gnu89", "-w", *compiled_inputs, "-o", str(uninst_exe), *cflags, "-lm"]
-        c_res = subprocess.run(cmd_compile, capture_output=True, text=True)
+        c_res = repos.run_c_compile(cmd_compile)
         if c_res.returncode != 0:
             return {"success": False, "error": f"Failed to compile uninstrumented source: {c_res.stderr}"}
 

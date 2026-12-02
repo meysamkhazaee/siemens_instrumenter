@@ -173,6 +173,12 @@ def detect_language(path):
 # Process helper
 # ============================================================
 
+# Restrict glibc headers to POSIX.1-2001 so they do not declare
+# getline()/getdelim(), which old C programs (e.g. Siemens replace)
+# define themselves with a different signature.
+POSIX_COMPAT_FLAG = "-D_POSIX_C_SOURCE=200112L"
+
+
 def run_process(command):
 
     return subprocess.run(
@@ -251,6 +257,17 @@ def run_clang_ast(
     #   GNU89 / K&R
     # ========================================================
 
+    legacy_flags = [
+        "-std=gnu89",
+
+        "-Wno-implicit-int",
+        "-Wno-implicit-function-declaration",
+        "-Wno-return-mismatch",
+        "-Wno-return-type",
+        "-Wno-deprecated-non-prototype",
+        "-Wno-empty-body",
+    ]
+
     modes = [
 
         (
@@ -263,15 +280,26 @@ def run_clang_ast(
 
         (
             "GNU89 / K&R C",
-            [
-                "-std=gnu89",
+            legacy_flags,
+            True,
+        ),
 
-                "-Wno-implicit-int",
-                "-Wno-implicit-function-declaration",
-                "-Wno-return-mismatch",
-                "-Wno-return-type",
-                "-Wno-deprecated-non-prototype",
-                "-Wno-empty-body",
+        # glibc fallbacks: hide POSIX-2008 declarations (e.g. getline)
+        # that clash with programs defining their own (Siemens replace).
+        (
+            "GNU C11 + POSIX-2001",
+            [
+                "-std=gnu11",
+                POSIX_COMPAT_FLAG,
+            ],
+            False,
+        ),
+
+        (
+            "GNU89 / K&R C + POSIX-2001",
+            [
+                *legacy_flags,
+                POSIX_COMPAT_FLAG,
             ],
             True,
         ),

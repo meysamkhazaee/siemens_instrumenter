@@ -16,6 +16,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
 import tarfile
 import threading
 import zipfile
@@ -545,6 +546,26 @@ def find_gcc() -> str:
             if cand.is_file():
                 return str(cand.resolve())
     return "gcc"
+
+
+# Restrict glibc headers to POSIX.1-2001 so they do not declare getline()/getdelim(),
+# which old C programs (e.g. Siemens replace) define with a different signature.
+POSIX_COMPAT_FLAG = "-D_POSIX_C_SOURCE=200112L"
+
+
+def run_c_compile(cmd: list[str]) -> subprocess.CompletedProcess:
+    """Run a C compile command; on failure retry once with POSIX_COMPAT_FLAG.
+
+    The retry only fires when the first attempt fails, so programs that already
+    build are compiled exactly as before.
+    """
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode == 0 or POSIX_COMPAT_FLAG in cmd:
+        return result
+    retry = subprocess.run([cmd[0], POSIX_COMPAT_FLAG, *cmd[1:]], capture_output=True, text=True)
+    if retry.returncode == 0:
+        return retry
+    return result
 
 
 def detect_compile_flags(h_files: dict[str, Path], source_dirs: list[Path]) -> list[str]:
