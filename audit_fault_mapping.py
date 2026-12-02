@@ -87,14 +87,23 @@ def _statement_candidates(details: list[dict], points_by_marker: dict[int, objec
     return out
 
 
-def _category(ids: set[int], smap, executed_any: set[int], executed_fail: set[int], stmt_cands: set[int], header_only: bool) -> str:
+def _category(ids: set[int], smap, executed_any: set[int], executed_fail: set[int], stmt_cands: set[int], header_only: bool,
+              changed_lines: set[tuple[str, int]] | None = None) -> str:
     if not ids:
         return "header_only" if header_only else "unmapped"
     if not ids & executed_any:
         return "never_executed"
     if stmt_cands and not ids & stmt_cands:
         return "off_statement"
-    if stmt_cands and any(smap[i]["kind"] in MERGE_KINDS for i in ids if i in smap) and not (ids <= stmt_cands):
+    # A merge marker on a changed line chosen although statement-level
+    # predicates exist. Since v1.4.0 merges are live and may legitimately
+    # dominate other (e.g. macro use-site) lines, so only merges *on* a
+    # changed line count.
+    if stmt_cands and any(
+        smap[i]["kind"] in MERGE_KINDS
+        and (changed_lines is None or (smap[i]["file"], int(smap[i]["line"])) in changed_lines)
+        for i in ids - stmt_cands if i in smap
+    ):
         return "merge_with_statement"
     if not ids & executed_fail:
         return "not_executed_by_failing"
@@ -167,6 +176,9 @@ def audit_version(ds: Path, input_dir: Path) -> dict:
 
     header_only = all(c.get("header") for c in changes) if changes else False
     stmt_cands = _statement_candidates(details, by_marker)
+    changed_set = {
+        (c["file"], int(ln)) for c in changes if not c.get("header") for ln in (c.get("faulty_lines") or [])
+    }
     changed_lines = ";".join(
         f"{c['file']}:{','.join(map(str, c.get('faulty_lines') or []))}{'(h)' if c.get('header') else ''}" for c in changes
     )
@@ -181,7 +193,7 @@ def audit_version(ds: Path, input_dir: Path) -> dict:
         "stored_desc": _desc(stored, smap),
         "stored_executed_any": int(bool(stored & executed_any)),
         "stored_executed_fail": int(bool(stored & executed_fail)),
-        "stored_category": _category(stored, smap, executed_any, executed_fail, stmt_cands, header_only),
+        "stored_category": _category(stored, smap, executed_any, executed_fail, stmt_cands, header_only, changed_set),
         "stmt_candidates": " ".join(map(str, sorted(stmt_cands))),
         "stmt_candidate_executed": int(bool(stmt_cands & executed_any)),
         "current_ids": " ".join(map(str, sorted(current))),
@@ -190,7 +202,7 @@ def audit_version(ds: Path, input_dir: Path) -> dict:
         "current_hunk_rules": " ".join(str(d.get("fault_mapping")) for d in details),
         "current_executed_any": int(bool(current & executed_any)),
         "current_executed_fail": int(bool(current & executed_fail)),
-        "current_category": _category(current, smap, executed_any, executed_fail, stmt_cands, header_only),
+        "current_category": _category(current, smap, executed_any, executed_fail, stmt_cands, header_only, changed_set),
         "mapping_changed": int(stored != current),
         "diff_category": _diff_category(stored, current, smap, executed_any, [str(d.get("fault_mapping")) for d in details]),
         "cc_column": cc_stored_col,
