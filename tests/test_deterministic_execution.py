@@ -52,7 +52,7 @@ class DeterministicExecutionTests(unittest.TestCase):
         self.assertNotIn("getpid", src)
         self.assertIn("env=repos.EXEC_ENV", src)
 
-    def test_missing_stdin_file_is_flagged_and_runs_with_empty_stdin(self):
+    def test_missing_stdin_file_is_a_hard_error(self):
         import run_test_scenarios as rts
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -65,8 +65,11 @@ class DeterministicExecutionTests(unittest.TestCase):
         self.assertIsNone(tests[0]["stdin_missing"])
         self.assertEqual(tests[1]["stdin_missing"], "absent.txt")
         self.assertIsNone(tests[1]["stdin_file"])
-        src = inspect_source(rts.run_single_test_pair)
-        self.assertIn('else b""', src)
+        with self.assertRaises(rts.MissingInputError):
+            rts.require_complete_inputs("x", tests, universe, root)
+        rts.require_complete_inputs("x", tests[:1], universe, root)
+        with self.assertRaises(rts.MissingInputError):
+            rts.require_complete_inputs("x", [], universe, root)
 
     def test_quoted_redirection_characters_are_literal_arguments(self):
         import run_test_scenarios as rts

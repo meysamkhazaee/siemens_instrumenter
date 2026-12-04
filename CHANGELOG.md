@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.0] - 2026-12-04
+
+### Changed
+- Output is efl-dataset-v3 only (`siemens_dataset.py` + verbatim `dataset_v3.py`), at `results/<suite>/<program>/v<N>/full/`: deduplicated traces, all tests, source map and `fault.json` with one location per diff hunk, and a manifest with sha256s and the instrumenter version. Test ids, statuses, `cc`, fault points and mapping rules are unchanged. Differences from v2: a timeout is status `U` and excluded (v2: `F`; no case in the current data); `cc` is -1 when no hunk is mapped (v2: 0; printtokens v4, v6).
+- A test whose stdin file is missing from the benchmark input is now an error (was a warning), as is an empty universe.
+
+### Added
+- Input provenance: `manifest.inputs` (sha256 of the universe and source files, count and digest of the test input files) and `results/<suite>/<program>/inputs.sha256`.
+- `tests/test_dataset_v3.py`.
+
+### Removed
+- The v2 writer (`traces.tsv.gz`, `tests.tsv`, `source_map.csv`, `source_changes.json`, `metadata.json`, `summary.json`, `cache_manifest.json`) and `sync_efl_datasets.py`.
+
 ## [1.4.2] - 2026-12-02
 
 ### Fixed

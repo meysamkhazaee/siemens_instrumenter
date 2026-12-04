@@ -51,20 +51,20 @@ python run_test_scenarios.py --repo grep --version all -j 8
 
 ---
 
-## ۳. ساختار خروجی استاندارد و کم‌حجم (`efl-dataset-v2`)
+## ۳. ساختار خروجی (`efl-dataset-v3`)
 
-برای حذف تکرار ۴ برابری و کاهش چشمگیر حجم، فایل‌های قدیمی (`_dataset.txt`، `_tagged.txt`، `_detailed.json` و `cmp.v0.*.csv`) دیگر تولید نمی‌شوند و هر نسخه مستقیماً در مسیر `output/results/<repo>/<version>/full/` ذخیره می‌شود (جزئیات کامل در `../DATASET_FORMAT_README.md` و `output/results/DATASET_README.md`):
+هر نسخه خطادار یک پوشه efl-dataset-v3 در مسیر `output/results/<suite>/<repo>/<version>/full/` است (`suite` برابر `siemens` یا `sir`). مشخصات کامل در `DATASET_FORMAT_README.md` آمده و `dataset_v3.py` خواننده، اعتبارسنج و نویسنده مرجع است (کپی بدون تغییر از defects4j_instrumenter). نسخه v2 دیگر تولید نمی‌شود.
 
-- **`traces.tsv.gz`**: فایل TSV فشرده‌شده با Gzip و دارای هدر `test_id\tstatus\tcc\tpath` که در آن `path` دنباله شناسه‌های عددی گره‌ها (بدون پیشوند `P` و جداشده با فاصله) است.
-- **`tests.tsv`**: نگاشت کامل `T1..TN` به دستور دقیق هر تست در `testplans.alt/universe` به همراه وضعیت، `cc`، طول مسیر و زمان اجرا.
-- **`source_map.csv`**: نگاشت هر نقطه (`id` / `P<id>`) به فایل، خط، ستون، تابع و نوع گره AST (`kind`).
-- **`source_changes.json`**: خطوط تغییریافته و متن تغییر بین نسخه سالم و خطادار.
-- **`summary.json`** و **`metadata.json`**: خلاصه آماری نسخه، مدل اینسترومنتیشن و `fault_predicate_ids`.
-- **`cache_manifest.json`**: اندازه و کدهای SHA-256 فایل‌ها.
+- **`manifest.json`**: هویت نسخه، شمارش‌ها، SHA-256 همه فایل‌ها و (کلید `inputs`) SHA-256 فایل‌های ورودی بنچمارک.
+- **`traces.bin.zst`**: مسیرهای اجرای یکتا (هر مسیر تکراری یک بار).
+- **`tests.tsv.zst`**: همه تست‌ها به ترتیب فایل universe با وضعیت، `cc`، شماره مسیر و محل‌های خطای اجراشده.
+- **`source_map.tsv.zst`**: نگاشت هر نقطه به فایل، خط، ستون، تابع و نوع گره AST.
+- **`fault.json`**: محل‌های خطا (یک محل برای هر hunk تغییر) و نقاط نگاشت‌شده آن‌ها.
+
+فایل ورودی گمشده (مثلاً stdin یک تست) خطای قطعی است و اجرا متوقف می‌شود. اعتبارسنجی:
 
 ```bash
-# تبدیل دیتاست‌های قدیمی (در صورت وجود) به فرمت جدید:
-python sync_efl_datasets.py
+python dataset_v3.py output/results/siemens/*/v*/full
 ```
 
 ---

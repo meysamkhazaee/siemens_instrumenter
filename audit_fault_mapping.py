@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Audit the fault-predicate mapping of generated efl-dataset-v2 versions.
+"""Audit the fault-predicate mapping of generated efl-dataset-v3 versions.
 
-For every ``results/<program>/v<N>/full`` dataset this compares
+For every ``results/<suite>/<program>/v<N>/full`` dataset this compares
 
-* the fault predicates stored in ``summary.json`` (the mapping the dataset was
+* the fault points stored in ``fault.json`` (the mapping the dataset was
   generated with, "stored"), and
 * the fault predicates the current mapping code (``run_test_scenarios``)
   derives from the source files alone ("current"),
@@ -18,7 +18,7 @@ of the faulty source, so the current mapping can be checked against the
 stored traces without re-running the tests.
 
 Usage:
-    python audit_fault_mapping.py --results <work>/01-instrumentation/results \\
+    python audit_fault_mapping.py --results <work>/01-instrumentation/results/siemens \\
         --input-dir <work>/input --out <work>/fault_mapping_audit.csv
 """
 
@@ -26,51 +26,25 @@ from __future__ import annotations
 
 import argparse
 import csv
-import gzip
-import json
 import sys
 from collections import Counter
 from pathlib import Path
 
+import dataset_v3
 import repos
 import run_test_scenarios as rts
 
 MERGE_KINDS = {"IfMerge", "SwitchExit"}
 
 
-def _read_source_map(path: Path) -> dict[int, dict]:
-    with path.open(newline="", encoding="utf-8") as f:
-        return {int(r["id"]): r for r in csv.DictReader(f)}
-
-
-def _read_traces(path: Path):
-    """Yield (status, set_of_predicate_ids, cc) per included test."""
-    with gzip.open(path, "rt", encoding="utf-8") as f:
-        header = f.readline().rstrip("\n").split("\t")
-        i_status, i_cc, i_path = header.index("status"), header.index("cc"), header.index("path")
-        for line in f:
-            parts = line.rstrip("\n").split("\t")
-            ids = {int(t) for t in parts[i_path].split() if t.isdigit()}
-            yield parts[i_status], ids, parts[i_cc]
-
-
-def _evaluator_truth(source_changes: list[dict], smap: dict[int, dict], summary_ids: list[int]) -> set[int]:
-    """Re-implementation of efl_evaluation.ground_truth fault-predicate derivation."""
-    truth: set[int] = set()
-    unmapped_files = set()
-    for ch in source_changes:
-        if ch.get("header") or not ch.get("faulty_lines"):
-            continue
-        for ln in ch["faulty_lines"]:
-            hits = [pid for pid, r in smap.items() if int(r["line"]) == int(ln) and r["file"] == ch["file"]]
-            if hits:
-                truth.update(hits)
-            else:
-                unmapped_files.add(ch["file"])
-    for pid in summary_ids:
-        if pid in smap and smap[pid]["file"] in unmapped_files:
-            truth.add(pid)
-    return truth
+def _hunks(fault: dict) -> list[dict]:
+    """Fault locations as (file, header, faulty lines) like the runner's change records."""
+    out = []
+    for loc in fault["locations"]:
+        span = loc.get("buggy_lines")
+        lines = list(range(span[0], span[1] + 1)) if span else [e["line"] for e in loc["lines"] if e.get("line")]
+        out.append({"file": loc["file"], "header": loc.get("reason", "").startswith("header"), "faulty_lines": lines})
+    return out
 
 
 def _desc(ids, smap) -> str:
@@ -126,10 +100,10 @@ def _diff_category(stored: set[int], current: set[int], smap, executed_any: set[
 
 
 def audit_version(ds: Path, input_dir: Path) -> dict:
-    summary = json.loads((ds / "summary.json").read_text(encoding="utf-8"))
-    changes = json.loads((ds / "source_changes.json").read_text(encoding="utf-8"))
-    smap = _read_source_map(ds / "source_map.csv")
-    program, version = summary["program"], summary["version"]
+    data = dataset_v3.Dataset(ds)
+    program, version = data.manifest["benchmark"]["project"], "v" + data.manifest["benchmark"]["bug"]
+    changes = _hunks(data.fault)
+    smap = {int(r[0]): {"file": r[1], "line": r[2], "kind": r[5]} for r in data.source_map}
 
     # Current mapping from the sources only.
     info = repos.get_repo_info(program)
@@ -153,26 +127,23 @@ def audit_version(ds: Path, input_dir: Path) -> dict:
         if r is None or int(r["line"]) != p.line or r["kind"] != p.kind:
             raise RuntimeError(f"{program}/{version}: source_map mismatch at P{pid}")
 
-    stored = set(summary.get("fault_predicate_ids", []))
+    stored = set(data.fault["fault_point_ids"])
     current = set(markers)
 
     executed_any: set[int] = set()
     executed_fail: set[int] = set()
     n_pass = n_fail = cc_stored_col = cc_stored = cc_current = 0
-    eval_stored = _evaluator_truth(changes, smap, sorted(stored))
-    eval_current = _evaluator_truth(changes, smap, sorted(current))
-    cc_eval_current = 0
-    for status, ids, cc in _read_traces(ds / "traces.tsv.gz"):
+    for test, trace in data.expanded():
+        ids = set(trace)
         executed_any |= ids
-        if status == "F":
+        if test.status == "F":
             n_fail += 1
             executed_fail |= ids
             continue
         n_pass += 1
-        cc_stored_col += cc == "1"
+        cc_stored_col += test.cc == 1
         cc_stored += bool(ids & stored)
         cc_current += bool(ids & current)
-        cc_eval_current += bool(ids & eval_current)
 
     header_only = all(c.get("header") for c in changes) if changes else False
     stmt_cands = _statement_candidates(details, by_marker)
@@ -208,10 +179,6 @@ def audit_version(ds: Path, input_dir: Path) -> dict:
         "cc_column": cc_stored_col,
         "cc_stored": cc_stored,
         "cc_current": cc_current,
-        "evaluator_ids_stored": " ".join(map(str, sorted(eval_stored))),
-        "evaluator_ids_current": " ".join(map(str, sorted(eval_current))),
-        "evaluator_consistent_current": int(eval_current == current),
-        "cc_evaluator_current": cc_eval_current,
     }
 
 
@@ -228,7 +195,7 @@ def main() -> int:
     )
     rows = []
     for ds in datasets:
-        if not (ds / "summary.json").is_file():
+        if not (ds / "manifest.json").is_file():
             continue
         rows.append(audit_version(ds, args.input_dir))
     if not rows:
@@ -244,7 +211,7 @@ def main() -> int:
     for col in ("stored_category", "current_category", "current_rule", "diff_category"):
         print(f"{col}: " + ", ".join(f"{k}={v}" for k, v in sorted(Counter(r[col] for r in rows).items())))
     print(f"mapping changed: {sum(r['mapping_changed'] for r in rows)}")
-    print(f"evaluator-consistent (current): {sum(r['evaluator_consistent_current'] for r in rows)}/{len(rows)}")
+    print(f"cc column = stored mapping: {sum(r['cc_column'] == r['cc_stored'] for r in rows)}/{len(rows)}")
     return 0
 
 

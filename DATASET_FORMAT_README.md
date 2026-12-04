@@ -1,158 +1,172 @@
-# راهنمای جامع ساختار دیتاست، مدل اینسترومنتیشن و تطبیق با کد منبع (`efl-dataset-v2`)
+# Siemens/SIR datasets (efl-dataset-v3)
 
-این سند ساختار استاندارد و بهینه‌شده خروجی ابزارهای **Siemens Instrumenter** و **Defects4J Instrumenter** و نحوه مصرف آن‌ها در **EFL** را تعریف می‌کند تا هر زمان با دیتاست‌های تولیدشده کار کردید، به‌سادگی بدانید:
-1. برنامه چگونه اینسترومنت شده است؛
-2. هر فایل و هر ستون در دیتاست خروجی چه معنایی دارد؛
-3. هر رویداد مسیر اجرا (`trace`) و هر `test_id` دقیقاً به کدام فایل، خط، متد و تست‌کیس در کد منبع اولیه و نسخه خطادار Siemens یا Defects4J مربوط می‌شود.
+`run_test_scenarios.py` writes one efl-dataset-v3 directory per faulty version at
+`output/results/<suite>/<program>/v<N>/full/` (`<suite>` is `siemens` or `sir`). The format is specified below
+(a verbatim copy of the canonical specification of `defects4j_instrumenter` at commit eb498c7);
+`dataset_v3.py` is a verbatim copy of its reference reader, validator and writer, and
+`python dataset_v3.py DIR...` validates datasets. Writing needs the `zstd` program. There is no v2 output.
 
----
+## Siemens/SIR producer notes
 
-## ۱. مقایسه فرمت قبلی با ساختار جدید (`efl-dataset-v2`)
-
-در نسخه قبلی، هر مسیر اجرا هم‌زمان در چند فایل حجیم و تکراری (`cmp.v0.*.csv`, `v*_dataset.txt`, `v*_tagged.txt`, `v*_detailed.json`, کپی در `work/datasets/` یا `output/datasets/`، و `trace.bin`های خام) ذخیره می‌شد و کدهای C زیمنس نیز در دو مسیر تکراری کامپایل می‌شدند. در ساختار جدید **فایل‌های تکراری و قدیمی دیگر تولید نمی‌شوند**:
-
-| بخش | ساختار قبلی (حذف‌شده) | ساختار جدید (`efl-dataset-v2`) | مزیت |
-|---|---|---|---|
-| **مسیرهای اجرا** | `cmp.v0.*.csv` (کوتیشن‌دار با `P1,P2,...`) + `v*_dataset.txt` + `v*_tagged.txt` + `"trace"` در `v*_detailed.json` | یک فایل واحد **`traces.tsv.gz`** با هدر شفاف و توکن‌های عددی جداشده با فاصله | حذف تکرار ۴ تا ۶ برابری + کاهش ۸۵ تا ۹۸٪ حجم روی دیسک |
-| **نگاشت و متادیتای تست‌ها** | `tests.jsonl` + `excluded_tests.csv` + آرایه `tests` در `v*_detailed.json` | یک فایل **`tests.tsv`** شامل تمام تست‌های اجراشده و حذف‌شده | سبک، جدول‌محور و قابل باز کردن مستقیم در Excel / Pandas |
-| **خلاصه نسخه** | `v*_detailed.json` (حجیم به‌خاطر متن trace) | **`summary.json`** (فقط آمار، شناسه خطاها و خلاصه کیفیت اوراکل) | سبک و سریع برای اسکریپت‌های گزارش‌گیری |
-| **نسخه‌های میانی Siemens** | کپی‌برداری `inputs/` و کامپایل دوگانه در `source/` و `source.alt/` و `versions.alt/` | فقط یک نسخه کامپایل در `output/siemens/<repo>/orig/` و `v1..vN/` | کاهش بیش از ۵۰٪ فضای بیلد و زمان کامپایل |
-| **فایل‌های خام Defects4J** | باقی‌ماندن `tests/*/trace.bin` و `checkouts/` بعد از اتمام | پاک‌سازی خودکار پس از ساخت `traces.tsv.gz` (مگر با `--keep-raw-traces` / `--keep-checkouts`) | جلوگیری از اشغال ده‌ها گیگابایت فضای اضافی |
-
-> **نکته الگوریتمی مهم (چرا تکرارهای داخل مسیر حذف نشده‌اند؟):**
-> موتور EFL روی **توالی دقیق و ترتیبی اجرا** N-gram می‌سازد و احتمال شرطی محاسبه می‌کند؛ بنابراین حذف تکرار حلقه‌ها (تبدیل به Set یا Coverage) نتیجه الگوریتم EFL را تغییر می‌دهد. فشرده‌سازی در فرمت جدید از طریق **Gzip روی جریان TSV** و **حذف تکرار بین فایل‌ها** انجام شده و کاملاً **بدون اتلاف (Lossless)** است.
-
----
-
-## ۲. مدل اینسترومنتیشن در هر دو بنچ‌مارک
-
-### الف) بنچ‌مارک Siemens (`siemens_instrumenter`)
-- **ابزار و سطح اینسترومنتیشن:** تحلیلگر AST مبتنی بر Clang (`instrumenter.py`) در سطح **ساختارهای کنترلی و بلوک‌های پایه (Basic Block / Control-Flow AST Points)** روی کد C/C++ (مانند ورود تابع، `IfStmt`، `WhileStmt`، `ForStmt`، `DoStmt`، `SwitchStmt` و شاخه‌ها).
-- **چگونگی تخصیص شناسه‌ها:** نقاط کشف‌شده در کد منبع اصلی (`orig`) به‌صورت قطعی مرتب شده و شماره‌های `1, 2, 3, ...` (معادل `P1, P2, P3, ...`) به آن‌ها داده می‌شود.
-- **ساختار نسخه‌های کد روی دیسک:**
-  - کدهای **اولیه و دست‌نخورده (Uninstrumented):**
-    - نسخه سالم مرجع: `siemens_instrumenter/input/siemens/<repo>/source/<stem>.c` (یا `source.alt/source.orig/<stem>.c`)
-    - نسخه‌های خطادار: `siemens_instrumenter/input/siemens/<repo>/versions.alt/versions.orig/v<id>/<stem>.c` (یا `source.alt/v<id>/<stem>.c`)
-    - استخر تست و ورودی‌ها: `testplans.alt/universe` و `inputs/` در همان پوشه ورودی.
-  - کدهای **اینسترومنت‌شده و باینری‌های کامپایل‌شده:**
-    - نسخه سالم اینسترومنت‌شده: `siemens_instrumenter/output/siemens/<repo>/orig/<stem>.c` و `<stem>.exe`
-    - نسخه خطادار اینسترومنت‌شده: `siemens_instrumenter/output/siemens/<repo>/v<id>/<stem>.c` و `<stem>.exe`
-- **اوراکل pass/fail:** هر تست از `universe` هم روی باینری سالم `orig` و هم روی باینری خطادار `v<id>` اجرا می‌شود؛ در صورت تفاوت `stdout` یا `returncode` (یا timeout)، وضعیت تست `F` است.
-
-### ب) بنچ‌مارک Defects4J (`defects4j_instrumenter`)
-- **ابزار و سطح اینسترومنتیشن:** ایجنت جاوا (`java.lang.instrument` + کتابخانه **ASM**) در سطح **خطوط اجرایی بایت‌کد جاوا (`LineNumberNode` / `visitLineNumber`)**.
-- **چگونگی تخصیص شناسه‌ها:** ابزار `ClassScanner` کلاس‌های کامپایل‌شده نسخه باگی (`b`) را بر اساس محدوده انتخاب‌شده (`--instrument-scope`: `relevant`، `modified` یا `all`) اسکن کرده و به‌صورت قطعی (بر اساس نام کلاس، متد، توصیف‌گر و شماره خط) شناسه عددی `1, 2, 3, ...` می‌سازد.
-- **جمع‌آوری مسیر در زمان اجرا:** `EflTransformer` در هر خط شماره‌گذاری‌شده بایت‌کد، فراخوانی `TraceRuntime.hit(predicateId)` را تزریق می‌کند (بدون تغییر فایل‌های `.java` روی دیسک) و ترتیب دقیق اجرا در باینری موقت ثبت و در نهایت به `traces.tsv.gz` تبدیل می‌شود.
-- **اوراکل pass/fail:** بر اساس خروجی `defects4j test` روی نسخه باگی (`v<id>b`)؛ اگر `failing_tests` غیرخالی باشد وضعیت `F` و اگر تست با موفقیت تمام شود `T` است.
+- Tests: one row per line of the universe file in file order; `test_id` = `T<line number>`, `name` = the universe
+  line (whitespace collapsed). Status `T`/`F` from comparing stdout, exit code and written files with the reference
+  (fixed) program; `oracle` = `rc=<exit code of the faulty program>`; `official_trigger` = 0.
+- Excluded tests: a timeout (15 s, either program) is status `U`, reason `timeout`; a run without any trace point is
+  excluded with reason `empty_trace`.
+- A test whose stdin file is missing from the benchmark input is a hard error (`MissingInputError`); so is an empty
+  universe.
+- Fault locations: one per difflib hunk between the reference and the faulty source (all `.c` files, then the
+  header files), in hunk order. `replace` -> `replacement`, `insert` (lines only in the faulty version) ->
+  `deletion`, `delete` (lines only in the reference) -> `omission`. Points come from the structural mapping of
+  `map_hunk_to_fault_points` (no tests, no traces). Each location has one `lines` entry with the mapping rule
+  (`exact_line`, `enclosing_statement`, `definition_use`, `nearest_fallback`, `cosmetic`, `header`, `unmapped`)
+  and `line` = first changed faulty line (for an omission: the faulty line before the gap). Rule `cosmetic`
+  (blank/comment-only on both sides) gives status `no_code`; a header-file hunk is `unmapped` (no runtime point).
+- `cc`: included passing test whose trace contains a point of any location; -1 everywhere when no location is mapped.
+- `manifest.inputs` (extra key): sha256 of the universe file and of every reference and faulty source file, the number
+  of distinct test input files (stdin and argument files) and the sha256 of their listing; the listing itself is
+  `output/results/<suite>/<program>/inputs.sha256` (`sha256  path` lines, paths relative to the program's input
+  directory).
+- `manifest.instrumenter.code_sha256` covers `dataset_v3.py`, `instrumenter.py`, `repos.py`,
+  `run_test_scenarios.py` and `siemens_dataset.py`.
 
 ---
 
-## ۳. ساختار پوشه خروجی و معنی تمام فایل‌ها
+# efl-dataset-v3 specification (canonical copy)
 
-هر نسخه تست‌شده (در هر دو پروژه) دقیقاً در این مسیر قرار می‌گیرد:
-```text
-results/<program>/v<id>/<test_set>/
-├── traces.tsv.gz        # مسیرهای اجرای تمام تست‌های معتبر (ورودی اصلی EFL)
-├── tests.tsv            # نگاشت test_id به نام/دستور دقیق تست و متادیتای اجرا
-├── source_map.csv       # نگاشت شناسه عددی گره (id / P<id>) به فایل، خط و تابع در کد منبع
-├── source_changes.json  # خطوط تغییریافته بین نسخه سالم (orig/fixed) و خطادار (buggy)
-├── metadata.json        # مشخصات برنامه، نسخه و مسیر کدهای منبع
-├── summary.json         # خلاصه آماری نسخه، شناسه‌های خطا و شمارش T / CC / F
-└── cache_manifest.json  # اندازه و SHA-256 فایل‌ها برای کش و اعتبارسنجی EFL
-```
+`defects4j_efl_instrumenter/dataset_v3.py` is the reference reader, validator and writer. It imports nothing from
+this project and can be copied verbatim. `tests/fixtures/toy_v3` is a small valid dataset. The format is
+benchmark-neutral; there is no v2 compatibility.
 
-### ۳.۱. فایل `traces.tsv.gz`
-فایل متنی با جداکننده Tab (`\t`) و فشرده‌شده با Gzip:
-```tsv
-test_id	status	cc	path
-T1	T	0	1 2 3 4 4 3 5
-T2	F	0	1 2 4 6
-T3	T	1	1 2 4 5
-```
-- **`test_id`**: شناسه یکتا و کوتاه تست (`T1`, `T2`, ...). این شناسه با ستون `test_id` در `tests.tsv` متناظر است (کوتاه بودن آن مانع خطای طول مسیر روی ویندوز در `fail_target_<name>` می‌شود).
-- **`status`**: نتیجه سخت‌گیرانه (Strict Oracle) تست برای EFL و SBFL؛ فقط `T` (موفق) یا `F` (ناموفق).
-- **`cc`**: برچسب حقیقت زمینه‌ای **Coincidental Correctness**:
-  - `1`: تست پاس شده (`status=T`)، **اما** حداقل یکی از گره‌های خطا (`fault_predicates`) در مسیر `path` آن اجرا شده است.
-  - `0`: در غیر این صورت (`status=F` یا تست سالم `T` بدون عبور از گره خطا).
-- **`path`**: دنباله دقیق شناسه‌های عددی گره‌ها به ترتیب زمانی اجرا با جداکننده فاصله (` `).
-  - هر عدد `k` دقیقاً معادل ستون `id` (و `P<k>` در ستون `predicate`) در فایل `source_map.csv` است.
+A dataset is one directory, by convention `<benchmark>/<program>/v<bug>/<selection>/`:
 
-**نحوه خواندن سریع با ابزارهای استاندارد:**
-```bash
-# مشاهده ۱۰ سطر اول در لینوکس/مک/WSL
-gzip -dc traces.tsv.gz | head -n 10
-```
-```python
-# خواندن مستقیم در پایتون / Pandas
-import pandas as pd
-df = pd.read_csv("traces.tsv.gz", sep="\t")
-```
+| File | Content |
+|---|---|
+| `manifest.json` | identity, counts, oracle, hashes |
+| `traces.bin.zst` | the unique traces |
+| `tests.tsv.zst` | all tests in original order |
+| `source_map.tsv.zst` | all points |
+| `fault.json` | ground truth |
 
-### ۳.۲. فایل `tests.tsv`
-فایل جدول‌دار شامل **همه** تست‌ها (چه تست‌های واردشده به `traces.tsv.gz` و چه تست‌های حذف‌شده با prefix `X1, X2, ...`):
-- **`test_id`**: `T1..TN` برای تست‌های موجود در `traces.tsv.gz`، یا `X1..XM` برای تست‌های حذف‌شده.
-- **`test_name`**:
-  - در **Siemens**: دستور دقیق آن سطر از فایل `testplans.alt/universe` (مثل `-t 5 < inputs/t12`) تا دقیقاً بدانید کدام ورودی باعث اجرای `T12` شده است.
-  - در **Defects4J**: نام کامل متد تست JUnit (مثل `org.apache.commons.lang3.math.NumberUtilsTest#testCreateNumber`).
-- **`status`**: `T` (موفق)، `F` (ناموفق)، یا `U` (نامشخص / خطا / timeout).
-- **`cc`**: `1` (تصادفاً موفق بر اساس ground truth) یا `0`.
-- **`included`**: `1` اگر در `traces.tsv.gz` آمده است؛ `0` اگر حذف شده است.
-- **`trace_len`**: تعداد کل رویدادهای ثبت‌شده در مسیر اجرای تست.
-- **`duration_sec`**, **`return_code`**, **`timed_out`**, **`reason`**: زمان اجرا، کد خروج، وضعیت timeout و دلیل حذف در صورت `included=0` (مثلاً `empty_trace` یا `invalid_or_fixed_failure`).
+A directory is a dataset if `manifest.json` has `"format": "efl-dataset-v3"` and `"format_version": 3`. Anything else
+is an error. Unknown extra JSON keys must be ignored; unknown TSV columns, trace encodings or enum values are errors.
+A writer writes to `<directory>.tmp` and renames it. Readers ignore directories that end in `.tmp`.
 
-### ۳.۳. فایل `source_map.csv`
-جدول نگاشت هر نقطه اینسترومنتیشن به کد منبع:
-- ستون‌های مشترک:
-  - `predicate`: نام نمادین قدیمی (`P1`, `P2`, ...)
-  - `id`: شناسه عددی (`1`, `2`, ...) — **همان عددی که در `traces.tsv.gz` می‌آید**
-  - `file`: مسیر/نام فایل سورس مبنا
-  - `line`: شماره خط در کد منبع
-  - `column`: شماره ستون (در Siemens دقیق از AST؛ در Defects4J مقدار `0` چون سطح خط بایت‌کد است)
-  - `function`: نام تابع (C) یا `Class#method` (Java)
-- ستون‌های تکمیلی:
-  - در Siemens: `kind` (نوع گره AST مثل `IfStmt`، `WhileStmt`) و `address`
-  - در Defects4J: `class`, `method`, `descriptor`, `event_type` (`line`)
+## Compression and text
 
-### ۳.۴. فایل `source_changes.json`
-فهرست بلاک‌های تغییریافته بین نسخه سالم و خطادار:
-- `file`: فایل منبع تغییریافته
-- `kind` / `change_type`: نوع تغییر (`replace`, `delete`, `insert`, `replacement`)
-- `reference_lines`: شماره خطوط در نسخه سالم (`orig` یا `fixed`)
-- `faulty_lines`: شماره خطوط متناظر در نسخه خطادار (`v<id>` یا `buggy`)
-- `reference_text` / `faulty_text`: متن خطوط قبل و بعد از باگ
-- `fault_mapping` / `fault_predicate_ids` (از نسخه 1.3.0، فقط Siemens): قاعده نگاشت این تغییر به گره‌های خطا و `id` گره‌های انتخاب‌شده (بخش ۳.۶).
+- `.zst` files are exactly one Zstandard frame, window log at most 27, no dictionary, with the content size in the
+  frame header and a checksum. Any standard decoder works (`ZSTD_decompress`, `zstd -d --long=27`).
+- TSV: UTF-8, LF, no quoting or escaping, first line is the header below (same names, same order), every line ends in
+  LF. Values never contain tab, CR or LF (a producer replaces or escapes such characters in names).
+- JSON: UTF-8.
 
-### ۳.۵. فایل‌های `summary.json`، `metadata.json` و `cache_manifest.json`
-- **`summary.json`**: شامل نسخه اسکیما (`efl-dataset-v2`)، نوع اینسترومنتیشن، تعداد تست‌های کشف/شامل/حذف‌شده، تعداد `pass_clean`، `coincidental_correct`، `fail` و لیست `fault_predicates` / `fault_predicate_ids`.
-- **`metadata.json`**: نام بنچ‌مارک، برنامه، شماره نسخه، `test_set` و مسیرهای سورس مبنا (و در Defects4J کلاس‌ها و تست‌های relevant/trigger).
-- **`cache_manifest.json`**: اندازه و هش `SHA-256` فایل‌های خروجی برای بررسی سلامت و کش EFL.
+## traces.bin.zst (uncompressed, little endian, no padding)
 
-### ۳.۶. نگاشت خطا به گره‌ها (`fault_mapping`، از نسخه 1.3.0)
-نگاشت فقط از روی کد منبع خطادار، diff با نسخه سالم و گره‌های اینسترومنتیشن انجام می‌شود (هرگز از نتیجه تست‌ها یا trace استفاده نمی‌شود). قاعده‌ها به ترتیب اولویت، برای هر خط تغییریافته:
+| Offset | Type | Value |
+|---|---|---|
+| 0 | 4 bytes | `EFLT` |
+| 4 | u32 | 3 |
+| 8 | u32 | id width in bytes `w`: 2 (`u16le`) or 4 (`u32le`) |
+| 12 | u64 | number of unique traces `U` |
+| 20 | u64 | total number of ids `I` |
+| 28 | U x u64 | length (number of ids) of each unique trace |
+| 28+8U | I x w bytes | ids of all unique traces, concatenated |
 
-- `enclosing_statement`: خط در شرط/سرآیند یک `if` / حلقه / `switch` است. گره‌های شاخه آن دستور (`IfThen`، `IfElse`، بدنه و `Exit` حلقه، `CaseEntry`) به‌علاوه گره‌ای که شرط تحت آن ارزیابی می‌شود (`IfBlock`/`LoopHeader` خود دستور یا در غیر این صورت گره غالب بر دستور) انتخاب می‌شوند؛ `IfMerge` و `SwitchExit` خود دستور هرگز انتخاب نمی‌شوند. تغییر امضای تابع (از جمله تعریف پارامترهای K&R) به `FunctionEntry` همان تابع نگاشت می‌شود.
-- `exact_line`: گره‌های سطح دستور (غیر merge) که روی خود خط تغییریافته قرار دارند.
-- `definition_use`: خط بیرون از همه توابع است و یک ماکرو (`#define`) یا متغیر سراسری تعریف می‌کند؛ همه خطوط استفاده از آن نام (به‌صورت تعدی از طریق ماکروها/تعاریف سراسری دیگر) با قاعده‌های بالا نگاشت می‌شوند.
-- `nearest_fallback`: روی خط گره‌ای نیست؛ گره غالب در همان تابع (نزدیک‌ترین گره قبلی که بلاک یا شاخه‌اش خط را در بر می‌گیرد) انتخاب می‌شود. حذف کد و کد کامنت‌شده (missing code) هم با گره غالب محل حذف نگاشت می‌شوند. گره‌های `after-statement` که بعد از یک بدنه بدون آکولاد درج می‌شوند (و در عمل داخل آکولادهای تولیدشده قرار می‌گیرند) فقط به همان بدنه تعلق دارند.
-- `unmapped`: هیچ گره‌ای قابل استخراج نیست.
+The size is exactly `28 + 8U + wI`. `w` is 2 if the dataset has fewer than 65536 points and 4 otherwise;
+`manifest.traces.encoding` says the same. Every id is in 1..N (N = number of points). A trace may have length 0.
+Traces are complete: never shortened or collapsed. Unique traces are distinct and ordered by first use in
+`tests.tsv` (included tests only), so the first included test always has `trace_index` 0. Passing and failing tests
+with the same trace share one entry.
 
-فقط برای هر تغییر: `cosmetic` (هر دو طرف فقط کامنت/خط خالی؛ نادیده گرفته می‌شود) و `header` (فایل header؛ بدون گره). در `summary.json` و `metadata.json` فیلد `fault_mapping` ضعیف‌ترین قاعده بین تغییرات غیر cosmetic و غیر header است (`exact_line` < `enclosing_statement` < `definition_use` < `nearest_fallback` < `unmapped`؛ یا `header` اگر فقط header تغییر کرده باشد). `metadata.json` همچنین `fault_predicate_ids` و `fault_mapping_rules` (قاعده هر تغییر) را دارد.
+## tests.tsv.zst
 
-ابزار `audit_fault_mapping.py` نگاشت ذخیره‌شده در دیتاست‌های موجود را با نگاشت فعلی مقایسه می‌کند و اجرای گره‌ها توسط تست‌ها را (فقط برای گزارش) بررسی می‌کند.
+Header: `test_id name status cc included trace_index reason oracle official_trigger locations`. One row per test, in
+the original order; nothing is dropped.
 
----
+| Column | Value |
+|---|---|
+| `test_id` | unique short id, `T<row>` with row from 1 |
+| `name` | test name (Java: `Class::method`, parameter index as `[i]`; C: command line). Unique in Defects4J; need not be in general |
+| `status` | `T` pass, `F` fail (assertion/exception/oracle mismatch), `U` unknown (timeout, crash, infrastructure), `S` skipped (ignored, assumption not met, no tests) |
+| `cc` | `1`: included, passing, and the trace contains a point of at least one fault location. `0` otherwise. `-1` on **every** row if `fault.json` status is `unavailable`: there is no label |
+| `included` | `1`: part of the dataset (status T or F, complete trace). `0`: kept for the record only |
+| `trace_index` | 0-based unique trace; `-1` if not included |
+| `reason` | empty if included; otherwise why not (non-empty, free word such as `ignored`, `timeout`, `trace_cap`, `not_trigger_failure`) |
+| `oracle` | free text of the producer. Defects4J: status without agent / status with agent, such as `T/T`, `-` if missing |
+| `official_trigger` | `1` if the benchmark lists this test as failing for this bug, else `0` (0 where the benchmark has no such list) |
+| `locations` | indices of the fault locations this test executed, comma separated, ascending, empty if none. For included tests of every status this equals {i : trace has a point of `locations[i].points`}. Allows other CC definitions without reading traces |
 
-## ۴. راهنمای عملی: تطبیق دیتاست با کد منبع و تست‌ها
+Expansion (the list of tests an algorithm sees) is the rows with `included=1`, in row order. `status` there is only T
+or F. A dataset may have no failing test (`manifest.status`); consumers decide what to do with it.
 
-فرض کنید در خروجی EFL یا `traces.tsv.gz` به **تست `T15`** و **گره `42` (`P42`)** برخورد کرده‌اید و می‌خواهید آن را در کد منبع اصلی پیدا کنید:
+## source_map.tsv.zst
 
-1. **پیدا کردن تست‌کیس اصلی:**
-   - در فایل `tests.tsv` سطر با `test_id = T15` را ببینید.
-   - ستون `test_name` در Siemens خط دقیق `universe` (و نام فایل ورودی در `inputs/`) را می‌دهد و در Defects4J نام کامل متد JUnit (`Class#method`) را می‌دهد.
-   - اگر بخواهید همان تست را دستی روی نسخه اینسترومنت‌شده Siemens اجرا کنید، باینری آن در `output/siemens/<repo>/v<id>/<stem>.exe` (و نسخه سالم در `orig/<stem>.exe`) قرار دارد.
-2. **پیدا کردن محل دقیق در کد منبع:**
-   - در `source_map.csv` سطر با `id = 42` (`predicate = P42`) را پیدا کنید.
-   - ستون‌های `file`، `line`، `column` و `function` مکان دقیق را در کد منبع اصلی (`input/siemens/<repo>/...` یا چک‌اوت Defects4J برای `<Project>-<id>b`) مشخص می‌کنند.
-3. **پیدا کردن محل باگ و مقایسه با نسخه سالم:**
-   - فایل `source_changes.json` را ببینید تا خطوط دقیق `faulty_lines` (در نسخه خطادار) و `reference_lines` (در نسخه سالم) را به همراه متن تغییر ببینید.
-   - فایل `summary.json` در فیلد `fault_predicate_ids` مشخص می‌کند کدام `id`ها نماینده خطوط خطا هستند (و مبنای محاسبه `cc=1` در `traces.tsv.gz` بوده‌اند)؛ قاعده نگاشت در `fault_mapping` آمده است (بخش ۳.۶).
+Header: `id file line column function kind`. Row k (from 1) has `id` = k. `file` is the path inside the buggy
+checkout, `line` from 1, `column` 0 if unknown, `function` is a free unique name (Java:
+`pkg.Class$Inner#method(descriptor)`; C: function name), `kind` is the kind of point (Java: `line`; C: AST kind).
+Several points may have the same file and line. A display name `P<id>` may be used in output only.
+
+## fault.json
+
+| Key | Value |
+|---|---|
+| `status` | `ok`: every location is mapped. `partial`: at least one location is mapped and at least one is not; `cc=0` may then be a false negative. `unavailable`: no location is mapped, no labels (`cc` = -1) |
+| `reason` | empty if `ok`, otherwise the reasons of the locations without points |
+| `fault_kind` | `replacement`, `deletion`, `omission`, `mixed` or `none` |
+| `label_source` | where the locations come from |
+| `fault_point_ids` | sorted union of the points of all locations |
+| `label_mismatches` | list of disagreements between label sources and source code; informational |
+| `locations` | list, `locations[i].index == i` |
+
+Location: `index`, `file`, `kind` (`replacement` | `deletion` = code of the buggy version that the fix removes |
+`omission` = the fix only adds code), `buggy_lines` `[first,last]` or null, `fixed_lines` `[first,last]` or null,
+`status`, `reason` (only if not mapped), `points` (sorted ids), `lines`. Location status: `mapped` (has points),
+`unmapped` (code, but no point: e.g. a declaration), `unavailable` (no usable label, e.g. an omission without
+candidate lines), `no_code` (only blank, comment, brace or import lines; ignored for the dataset status).
+`points` is non-empty exactly for `mapped`.
+
+Entry of `lines`: `line`, `rule`, `points`, optionally `file` (omission candidates), `range`, `reason`,
+`candidates`, `fld_unrankable`. Rules: `exact` (a point starts on this line), `statement` (a point of the innermost
+statement or condition that contains the line), `method_entry` (line of a method signature: first point of that
+method), `fld_candidate` (a changed line without code for which the label set names candidate lines),
+`unmapped` (with `reason`). Other producers may add rule names; consumers must only use `points` and `status`.
+
+The mapping uses static inputs only: no coverage and no test outcome.
+
+## manifest.json
+
+Required keys (more may be present):
+
+- `format` = `efl-dataset-v3`, `format_version` = 3
+- `status`: `ok`, or `no_failing_test` if no included test fails
+- `instrumenter` {`name`, `version`, `code_sha256`}
+- `benchmark` {`name`, `version`, `project`, `bug`, `subproject`}, all strings (Siemens: project = program, bug =
+  version number such as `"3"`, subproject empty)
+- `toolchain` {..}, `selection`, `granularity`
+- `labels` {`status` (same as in fault.json), `reason`, `fault_kind`, `cc_definition`}
+- `counts`: `tests` (rows), `included`, `fail`, `pass` (included only), `cc` (included rows with cc=1; null if
+  unavailable), `unique_traces` (U), `unique_events` (I), `events` (sum over included tests), `max_len`, `points` (N)
+- `traces` {`encoding`: `u16le`|`u32le`, `zstd_level`, `window_log`: 27}
+- `completeness` {`truncated`, `cap`, `excluded_by_reason` {reason: count}}. A test with a truncated trace is never
+  included (`reason` `trace_cap` or `disk_guard`)
+- `oracle` {`source`, `trigger_set`, `mismatches`}
+- `files` {name: {`sha256`, `bytes`, `raw_bytes`}} for the four other files. `sha256` and `raw_bytes` are of the
+  **uncompressed** content, `bytes` is the size on disk. Readers check all three.
+
+Defects4J adds: `options`, `instrument_scope`, `execution`, `oracle.failing_set`, `oracle.class_failures`,
+`completeness.empty_traces_included`, `completeness.byte_limit`.
+
+## Reading
+
+1. Parse and check the manifest. 2. For each file: size, decompress, length, sha256. 3. Parse `tests.tsv`, keep rows
+with `included=1`. 4. Parse the trace header, build offsets from the lengths. 5. The trace of a test is
+`ids[offset[i]:offset[i+1]]`. Tests with equal `trace_index` may share one array. The largest files hold hundreds of
+millions of ids; keep them in one typed array.
+
+## Differences from reports/storage_study.md section 4
+
+- new columns `official_trigger` and `locations`; statuses U and S; `cc` = -1 and status `unavailable`/`partial`
+  instead of `no_ground_truth`
+- names are always inline (no `names_ref`)
+- always one zstd frame (no split above 256 M ids; one frame can be decoded as a stream)
+- empty traces are included

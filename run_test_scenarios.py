@@ -11,20 +11,19 @@ Capabilities:
      - PASS (T): Output & side-effect files match oracle, fault location was NOT visited.
      - COINCIDENTAL_CORRECT (CC): Output matches oracle, BUT fault location WAS visited.
      - FAIL (F): Output, return code, timeout, or generated file differs from oracle.
-  4. Generation of compact EFL v2 datasets under output/results/<repo>/<version>/full/:
-     - traces.tsv.gz, tests.tsv, source_map.csv, source_changes.json,
-       metadata.json, summary.json, cache_manifest.json.
+  4. Generation of efl-dataset-v3 directories under output/results/<suite>/<repo>/<version>/full/
+     (manifest.json, traces.bin.zst, tests.tsv.zst, source_map.tsv.zst, fault.json; see
+     DATASET_FORMAT_README.md), with checksums of the benchmark inputs used.
 """
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
-import csv
 import difflib
-import gzip
-import hashlib
+import functools
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shlex
 import shutil
@@ -36,6 +35,7 @@ import time
 
 import instrumenter
 import repos
+import siemens_dataset
 
 
 SIEMENS_REPOS = list(repos.ALL_REPOS)
@@ -949,6 +949,48 @@ def run_single_test_pair(
     }
 
 
+class MissingInputError(RuntimeError):
+    """A test of the universe needs an input file that is not in the benchmark input."""
+
+
+def require_complete_inputs(repo_name: str, test_items: list, universe_path: Path, assets_dir: Path) -> None:
+    """Raise MissingInputError if the universe is empty or a test's stdin file is absent."""
+    if not test_items:
+        raise MissingInputError(f"{repo_name}: no tests in {universe_path}")
+    missing_stdin = [item for item in test_items if item.get("stdin_missing")]
+    if missing_stdin:
+        raise MissingInputError(
+            f"{repo_name}: {len(missing_stdin)}/{len(test_items)} tests redirect stdin from a missing file "
+            f"(e.g. line {missing_stdin[0]['test_id']}: {missing_stdin[0]['stdin_missing']}); "
+            f"the benchmark input under {assets_dir} is incomplete"
+        )
+
+
+def version_dataset_dir(results_base: Path, suite: str, repo_name: str, version_name: str) -> Path:
+    return results_base / suite.lower() / repo_name / version_name / "full"
+
+
+@functools.lru_cache(maxsize=1)
+def _toolchain() -> dict:
+    def first_line(command: list[str]) -> str:
+        try:
+            out = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            return (out.stdout or out.stderr).splitlines()[0].strip() if (out.stdout or out.stderr) else ""
+        except (OSError, subprocess.SubprocessError):
+            return ""
+    try:
+        import clang.cindex as cindex
+        libclang = getattr(cindex, "__version__", "") or ""
+    except Exception:
+        libclang = ""
+    return {
+        "engine": "clang_ast_c_instrumenter",
+        "compiler": first_line([repos.find_gcc(), "--version"]),
+        "libclang_python": libclang,
+        "python": platform.python_version(),
+    }
+
+
 def _find_siemens_assets_dir(input_base: Path, output_repo_dir: Path, repo_name: str) -> Path:
     repo_base = repos.find_repo_base(input_base, repo_name)
     candidates = [repo_base] if repo_base else []
@@ -988,7 +1030,7 @@ def execute_version_tests(
     workers: int = 6,
     orig_cache: dict | None = None,
 ):
-    """Run all tests for a specific repo and version, and write compact EFL v2 datasets."""
+    """Run all tests for a specific repo and version and write its efl-dataset-v3 directory."""
     repo_info = repos.get_repo_info(repo_name)
     suite_name = repo_info["suite"]
     repo_dir = siemens_output_base / repo_name
@@ -1045,12 +1087,7 @@ def execute_version_tests(
         test_items = test_items[:max_tests]
 
     total_tests = len(test_items)
-    missing_stdin = [item for item in test_items if item.get("stdin_missing")]
-    if missing_stdin:
-        print(
-            f"[WARN] {repo_name}: {len(missing_stdin)}/{total_tests} tests redirect stdin from a missing file "
-            f"(e.g. {missing_stdin[0]['stdin_missing']}); they run with empty stdin. Is the benchmark input complete?"
-        )
+    require_complete_inputs(repo_name, test_items, universe_path, assets_dir)
     print(f"\n[{repo_name.upper()} - {version_name}] Running {total_tests} tests with {workers} workers...")
     print(f"  Fault markers: {[f'P{m}' for m in sorted(fault_markers)]}")
 
@@ -1109,146 +1146,34 @@ def execute_version_tests(
     print(f"  --> Completed in {duration}s ({total_tests / max(duration, 0.001):.1f} tests/sec)")
     print(f"  --> PASS: {n_pass} | COINCIDENTAL_CORRECT (CC): {n_cc} | FAIL: {n_fail}")
 
-    # Write compact canonical EFL v2 output under results/<repo>/<version>/full/
-    results_ver_dir = output_results_base / repo_name / version_name / "full"
-    results_ver_dir.mkdir(parents=True, exist_ok=True)
-
-    # 1. traces.tsv.gz
-    traces_file = results_ver_dir / "traces.tsv.gz"
-    included_count = 0
-    excluded_count = 0
-    trace_lengths: list[int] = []
-    with gzip.open(traces_file, "wt", encoding="utf-8", newline="\n", compresslevel=6) as gz_out:
-        gz_out.write("test_id\tstatus\tcc\tpath\n")
-        for r in results:
-            if not r["trace_ids"]:
-                excluded_count += 1
-                continue
-            included_count += 1
-            trace_lengths.append(r["trace_len"])
-            gz_out.write(f"T{r['test_id']}\t{r['tag_strict']}\t{r['cc']}\t{' '.join(r['trace_ids'])}\n")
-
-    # 2. tests.tsv
-    tests_tsv_file = results_ver_dir / "tests.tsv"
-    with open(tests_tsv_file, "w", encoding="utf-8", newline="\n") as f:
-        f.write("test_id\ttest_name\tstatus\tcc\tincluded\ttrace_len\tduration_sec\treturn_code\ttimed_out\treason\n")
-        for r in results:
-            included = 1 if r["trace_ids"] else 0
-            reason = "" if included else "empty_trace"
-            safe_name = str(r["raw_line"]).replace("\t", " ").replace("\r", " ").replace("\n", " ")
-            f.write(
-                f"T{r['test_id']}\t{safe_name}\t{r['tag_strict']}\t{r['cc']}\t{included}\t"
-                f"{r['trace_len']}\t{r['duration_sec']}\t{r['return_code']}\t{r['timed_out']}\t{reason}\n"
-            )
-
-    # 3. source_map.csv
-    source_map_file = results_ver_dir / "source_map.csv"
+    # efl-dataset-v3 under results/<suite>/<repo>/<version>/full/ (DATASET_FORMAT_README.md)
+    results_ver_dir = version_dataset_dir(output_results_base, suite_name, repo_name, version_name)
     primary_file = next(iter(faulty_sources["c_files"]), f"{stem}.c")
-    with open(source_map_file, "w", newline="", encoding="utf-8") as f:
-        writer = csv.writer(f)
-        writer.writerow(["predicate", "id", "file", "line", "column", "function", "kind", "address"])
-        for p in all_points:
-            writer.writerow([
-                f"P{p.marker}",
-                p.marker,
-                getattr(p, "file_name", "") or primary_file,
-                p.line,
-                getattr(p, "col", 0),
-                getattr(p, "func", "main"),
-                getattr(p, "kind", ""),
-                "0x0",
-            ])
-
-    # 4. source_changes.json
-    source_changes_file = results_ver_dir / "source_changes.json"
-    changes_list = []
-    for fd in fault_details:
-        f_lines = list(fd.get("faulty_lines", []))
-        ref_lines = list(fd.get("reference_lines", []))
-        if not fd.get("header", False):
-            p_cand_line = next((p.line for p in all_points if p.marker == fd.get("p_marker")), None)
-            if p_cand_line and not f_lines:
-                f_lines.append(p_cand_line)
-        changes_list.append({
-            "file": fd.get("file", primary_file),
-            "kind": fd.get("type", "replace"),
-            "reference_lines": ref_lines,
-            "faulty_lines": f_lines,
-            "reference_text": fd.get("orig_text", []),
-            "faulty_text": fd.get("faulty_text", []),
-            "header": bool(fd.get("header", False)),
-            "fault_mapping": fd.get("fault_mapping"),
-            "fault_predicate_ids": list(fd.get("fault_predicate_ids", [])),
-        })
-    source_changes_file.write_text(json.dumps(changes_list, indent=2), encoding="utf-8")
-
-    # 5. metadata.json
-    v_num = int(version_name.lstrip("v"))
-    fault_mapping = fault_mapping_summary(fault_details)
-    metadata_file = results_ver_dir / "metadata.json"
-    metadata_file.write_text(json.dumps({
-        "benchmark": suite_name,
-        "program": repo_name,
-        "version": v_num,
-        "test_set": "full",
-        "source_file": primary_file,
-        "source_files": list(faulty_sources["c_files"].keys()),
-        "orig_source": str(orig_dir),
-        "faulty_source": str(faulty_dir),
-        "fault_predicate_ids": sorted(fault_markers),
-        "fault_mapping": fault_mapping,
-        "fault_mapping_rules": [fd.get("fault_mapping") for fd in fault_details],
-    }, indent=2), encoding="utf-8")
-
-    # 6. summary.json
-    summary_file = results_ver_dir / "summary.json"
-    summary_file.write_text(json.dumps({
-        "schema": "efl-dataset-v2",
-        "benchmark": suite_name,
-        "program": repo_name,
-        "version": version_name,
-        "test_set": "full",
-        "instrumentation": {
-            "granularity": "ast_basic_block_control_flow",
-            "engine": "clang_ast_c_instrumenter",
-            "predicate_format": "integer_id_matching_source_map_id",
-        },
-        "files": {
-            "traces": "traces.tsv.gz",
-            "tests": "tests.tsv",
-            "source_map": "source_map.csv",
-            "source_changes": "source_changes.json",
-            "metadata": "metadata.json",
-        },
-        "duration_sec": duration,
-        "tests_discovered": total_tests,
-        "tests_included": included_count,
-        "tests_excluded": excluded_count,
-        "total_trace_events": sum(trace_lengths),
-        "max_trace_events": max(trace_lengths, default=0),
-        "min_trace_events": min(trace_lengths, default=0),
-        "fault_predicates": [f"P{m}" for m in sorted(fault_markers)],
-        "fault_predicate_ids": sorted(fault_markers),
-        "fault_mapping": fault_mapping,
-        "counts": {
-            "pass_clean": n_pass,
-            "coincidental_correct": n_cc,
-            "fail": n_fail,
-        },
-    }, indent=2), encoding="utf-8")
-
-    # 7. cache_manifest.json
-    manifest_file = results_ver_dir / "cache_manifest.json"
-    outputs = []
-    for p in [traces_file, tests_tsv_file, summary_file, source_map_file, source_changes_file, metadata_file]:
-        h = hashlib.sha256(p.read_bytes()).hexdigest()
-        outputs.append({"name": p.name, "size": p.stat().st_size, "sha256": h})
-    manifest_file.write_text(json.dumps({
-        "schema": 1,
-        "fingerprint": f"{suite_name.lower()}-{repo_name}-{version_name}",
-        "options": {"format": "efl-dataset-v2"},
-        "outputs": outputs,
-    }, indent=2), encoding="utf-8")
+    test_files = [
+        path
+        for item in test_items
+        for path in ([item["stdin_file"]] if item.get("stdin_file") else []) + list(item.get("file_arg_paths", {}).values())
+    ]
+    sources = {f"reference/{rel}": path for rel, path in {**orig_sources["c_files"], **orig_sources["h_files"]}.items()}
+    sources.update({f"faulty/{rel}": path for rel, path in {**faulty_sources["c_files"], **faulty_sources["h_files"]}.items()})
+    inputs, listing = siemens_dataset.input_provenance(in_repo_dir, universe_path, test_files, sources)
+    listing_file = results_ver_dir.parent.parent / "inputs.sha256"
+    listing_file.parent.mkdir(parents=True, exist_ok=True)
+    listing_file.write_text("".join(f"{digest}  {name}\n" for digest, name in listing), encoding="utf-8")
+    manifest = siemens_dataset.write_version(
+        results_ver_dir,
+        suite=suite_name,
+        program=repo_name,
+        version=int(version_name.lstrip("v")),
+        results=results,
+        source_map=siemens_dataset.source_map_rows(all_points, primary_file),
+        changes=fault_details,
+        instrumenter_version=instrumenter.__version__,
+        toolchain=_toolchain(),
+        inputs=inputs,
+    )
+    counts = manifest["counts"]
+    included_count = counts["included"]
 
     return {
         "repo": repo_name,
@@ -1260,8 +1185,8 @@ def execute_version_tests(
         "n_pass": n_pass,
         "n_cc": n_cc,
         "n_fail": n_fail,
-        "traces_file": str(traces_file),
-        "summary_file": str(summary_file),
+        "dataset": str(results_ver_dir),
+        "fault_status": manifest["labels"]["status"],
     }
 
 
@@ -1298,7 +1223,7 @@ def main():
         "--out-datasets",
         dest="out_results",
         default="output/results",
-        help="Directory to write compact EFL v2 results (default: output/results)",
+        help="Directory to write efl-dataset-v3 results (default: output/results)",
     )
     parser.add_argument(
         "--max-tests",
@@ -1315,7 +1240,7 @@ def main():
     parser.add_argument(
         "--skip-existing",
         action="store_true",
-        help="Skip versions whose output summary.json and traces.tsv.gz already exist"
+        help="Skip versions whose dataset manifest.json already exists"
     )
 
     args = parser.parse_args()
@@ -1386,8 +1311,8 @@ def main():
                 print(f"[-] Version {v_name} not found in {r_name}")
                 continue
 
-            ver_out = results_base / r_name / v_name / "full"
-            if args.skip_existing and (ver_out / "summary.json").is_file() and (ver_out / "traces.tsv.gz").is_file():
+            ver_out = version_dataset_dir(results_base, repos.get_benchmark_suite(r_name), r_name, v_name)
+            if args.skip_existing and (ver_out / "manifest.json").is_file():
                 print(f"[SKIP] {r_name} {v_name} (already exists)")
                 continue
 
@@ -1412,7 +1337,7 @@ def main():
     )
     summary_path.write_text(json.dumps(merged_summaries, indent=2), encoding="utf-8")
 
-    readme_src = Path(__file__).resolve().parent.parent / "DATASET_FORMAT_README.md"
+    readme_src = Path(__file__).resolve().parent / "DATASET_FORMAT_README.md"
     readme_dst = results_base / "DATASET_README.md"
     if readme_src.is_file():
         readme_dst.write_text(readme_src.read_text(encoding="utf-8"), encoding="utf-8")
